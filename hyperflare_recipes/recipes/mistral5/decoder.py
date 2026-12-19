@@ -30,6 +30,7 @@ from .gdp import (
     GDPMetadata,
     GDPMultiLayerRecords,
     GDPScratch,
+    MixedGDPMetadata,
     PreparedGDP,
     run_gdp_multi_layer_commit,
 )
@@ -117,7 +118,7 @@ class Mistral5Metadata:
     """Fixed-address device metadata for one Mistral 5 decoder pass."""
 
     token_ids: torch.Tensor
-    gdp: GDPMetadata
+    gdp: GDPMetadata | MixedGDPMetadata
     sparse_mqa: SparseMQAMetadata
     logit_row_indices: torch.Tensor | None = None
 
@@ -154,6 +155,55 @@ class Mistral5Metadata:
             ),
         )
 
+    @classmethod
+    def allocate_mixed(
+        cls,
+        *,
+        decode_seqs: int,
+        decode_tokens: int,
+        prompt_offset: int,
+        prompt_tokens: int,
+        max_pages_per_seq: int,
+        device: torch.device | str,
+        checkpoint_export: bool = False,
+        use_active_width: bool = False,
+        logit_rows: int | None = None,
+    ) -> Mistral5Metadata:
+        """Allocate fixed-address mixed metadata with disjoint decode/verify and prompt slices."""
+        gdp = MixedGDPMetadata.allocate(
+            decode_seqs=decode_seqs,
+            decode_tokens=decode_tokens,
+            prompt_offset=prompt_offset,
+            prompt_tokens=prompt_tokens,
+            device=device,
+            checkpoint_export=checkpoint_export,
+        )
+        total_tokens = gdp.total_tokens
+        if logit_rows is not None and (type(logit_rows) is not int or not 0 < logit_rows <= total_tokens):
+            raise ValueError(f"logit_rows must be an integer in (0, {total_tokens}], got {logit_rows!r}")
+        return cls(
+            token_ids=torch.zeros((total_tokens,), dtype=torch.int32, device=device),
+            gdp=gdp,
+            sparse_mqa=SparseMQAMetadata.allocate_mixed(
+                decode_seqs=decode_seqs,
+                decode_tokens=decode_tokens,
+                prompt_offset=prompt_offset,
+                prompt_tokens=prompt_tokens,
+                max_pages_per_seq=max_pages_per_seq,
+                device=device,
+                use_active_width=use_active_width,
+            ),
+            logit_row_indices=(
+                torch.zeros((logit_rows,), dtype=torch.int64, device=device) if logit_rows is not None else None
+            ),
+        )
+
+    @property
+    def live_tokens(self) -> torch.Tensor:
+        if isinstance(self.gdp, MixedGDPMetadata):
+            return self.gdp.live_tokens
+        return self.gdp.num_tokens
+
     def clear(self) -> None:
         """Reset metadata buffers to zero live tokens and sequences."""
         self.token_ids.zero_()
@@ -176,6 +226,8 @@ class Mistral5Metadata:
         checkpoint_offset: int | None = None,
     ) -> int:
         """Populate metadata buffers for one live sequence at ``start_pos``."""
+        if isinstance(self.gdp, MixedGDPMetadata):
+            raise TypeError("populate_single_sequence does not apply to mixed Mistral5Metadata")
         if isinstance(token_ids, torch.Tensor):
             ids = token_ids.detach().to(device=self.token_ids.device, dtype=torch.int32).reshape(-1)
         else:
@@ -462,7 +514,7 @@ def _decoder_moe_reserve_sms(
     collective_sms: int,
 ) -> int:
     """Return SMs reserved from overlapped routed MoE for collectives and concurrent mixers."""
-    if stream_overlap and mode != "prefill" and device.type == "cuda":
+    if stream_overlap and mode not in ("prefill", "mixed", "mixed_verify") and device.type == "cuda":
         sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
         return max(collective_sms, max(4, sm_count // 4))
     return collective_sms
@@ -528,8 +580,11 @@ class PreparedMistral5Decoder:
         vocabulary_runtime=None,
         coordinator=None,
     ) -> None:
-        if mode not in ("prefill", "decode", "verify"):
-            raise ValueError(f"PreparedMistral5Decoder mode must be 'prefill', 'decode', or 'verify', got {mode!r}")
+        if mode not in ("prefill", "decode", "verify", "mixed", "mixed_verify"):
+            raise ValueError(
+                "PreparedMistral5Decoder mode must be 'prefill', 'decode', 'verify', 'mixed', or 'mixed_verify', "
+                f"got {mode!r}"
+            )
         if not isinstance(workspace, ScratchArena):
             raise TypeError("PreparedMistral5Decoder requires workspace to be a ScratchArena")
         if stream_overlap:
@@ -621,7 +676,7 @@ class PreparedMistral5Decoder:
             self.scratch.embed_out,
             session=session,
             name=f"{name}.embedding",
-            num_rows=metadata.gdp.num_tokens,
+            num_rows=metadata.live_tokens,
         )
         expand_block = triton.next_power_of_2(config.dim)
         self._expand_grid = (self.tokens, 1, 1)
@@ -705,7 +760,7 @@ class PreparedMistral5Decoder:
             emit_mxfp8_2=False,
         )
 
-        mqa_mode = "prefill" if mode == "prefill" else "decode"
+        mqa_mode = "prefill" if mode in ("prefill", "mixed", "mixed_verify") else "decode"
         mixer_mx_rows = self.scratch.mixer_mx.as_mxfp8_rows() if use_fused_mxfp8 else None
         ffn_mx_rows = self.scratch.ffn_mx.as_mxfp8_rows() if use_fused_mxfp8 else None
 
@@ -744,7 +799,7 @@ class PreparedMistral5Decoder:
                     runtime=runtime,
                     coordinator=coordinator,
                 )
-                if mode == "verify" and gdp_verify_plan is None:
+                if mode in ("verify", "mixed_verify") and gdp_verify_plan is None:
                     gdp_verify_plan = mixer.recurrent_plan
             else:
                 gdp_layer_idx = None
@@ -841,7 +896,7 @@ class PreparedMistral5Decoder:
                         shared_workspace=workspace,
                         clamp_scale=config.squared_relu_tanh_clamp_scale,
                         norm_eps=eps,
-                        num_valid_tokens=metadata.gdp.num_tokens,
+                        num_valid_tokens=metadata.live_tokens,
                         shared_encoded=ffn_mx_rows if ffn_emit_mxfp8 else None,
                         activation_mode=activation_mode,
                         reserve_sms=moe_reserve_sms,
@@ -979,8 +1034,10 @@ class PreparedMistral5Decoder:
         boundary_lens: torch.Tensor | None = None,
     ) -> None:
         """Commit accepted speculative verification steps across all GDP layers in one launch."""
-        if self.mode != "verify" or self.gdp_verify_plan is None:
-            raise RuntimeError("commit_gdp_speculation requires a decoder prepared in mode='verify'")
+        if self.mode not in ("verify", "mixed_verify") or self.gdp_verify_plan is None:
+            raise RuntimeError(
+                "commit_gdp_speculation requires a decoder prepared in mode='verify' or mode='mixed_verify'"
+            )
         rec = self.gdp_records if records is None else records
         if rec is None:
             raise ValueError("commit_gdp_speculation requires GDPMultiLayerRecords")
@@ -1046,7 +1103,7 @@ class PreparedMistral5Decoder:
             if spec.is_moe:
                 assert block.moe is not None and shortcut_in is not None
                 if block.routed_task is not None:
-                    side_inputs = [shortcut_in, meta.gdp.num_tokens]
+                    side_inputs = [shortcut_in, meta.live_tokens]
                     side_outputs = [
                         scratch.moe.expert_out if block.moe.has_routed_collective else scratch.moe.routed_output
                     ]
