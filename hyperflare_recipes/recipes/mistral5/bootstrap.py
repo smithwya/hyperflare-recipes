@@ -31,6 +31,13 @@ from hyperflare_recipes.components.grammar_delivery import (
     resolve_grammar_delivery,
 )
 from hyperflare_recipes.components.maintenance import PreparedMaintenance as StateMaintenance
+from hyperflare_recipes.components.mixed_batch import (
+    PreparedMixedBatch,
+    mixed_catalog_shapes,
+    mixed_graph_name,
+    mixed_sample_rows,
+    mixed_token_capacity,
+)
 from hyperflare_recipes.components.paged_resume import PreparedResume
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.parallel_draft import prepare_sampling_broadcasts
@@ -92,7 +99,7 @@ from .decoder import (
     decoder_weights_support_fused_w2_mxfp8,
 )
 from .frontend import CONTROL_TOKEN_IDS, VOCABULARY, prepare as prepare_frontend_settings, runtime_assets
-from .gdp import GDPMultiLayerRecords
+from .gdp import GDPMultiLayerRecords, MixedGDPMetadata
 from .mtp import MTPMetadata, MTPPool, PreparedMistral5MTP
 from .pool import PAGE_TOKENS, Mistral5StatePool, continuation_layout, page_bytes
 from .recipe import RECIPE, Mistral5Parameters
@@ -121,11 +128,22 @@ def _default_parameters() -> Mistral5Parameters:
     return replace(RECIPE.parameters, max_concurrency=4)
 
 
+def _mixed_prompt_offset(batch: int, width: int) -> int:
+    """16-row-aligned start index of the prompt slice after ``batch * width`` decode/verify rows."""
+    return ((batch * width + 15) // 16) * 16
+
+
+def _mixed_decoder_tokens(batch: int, width: int, prefill: int) -> int:
+    """Internal Mistral 5 decoder token capacity for disjoint decode/verify and prompt slices."""
+    return _mixed_prompt_offset(batch, width) + prefill
+
+
 def _sample_rows(config: PreparationConfig, slots: int) -> int:
-    """Return max logit/sampling row count across decode, resume, and speculative rounds."""
+    """Return max logit/sampling row count across decode, resume, speculative, and mixed rounds."""
+    mixed_max = max((mixed_sample_rows(b, w) for _, b, w, _ in getattr(config, "mixed_shapes", ())), default=0)
     if not config.mtp:
-        return slots
-    return max(slots, max((b * w for b, w in config.speculative_shapes), default=slots))
+        return max(slots, mixed_max)
+    return max(slots, mixed_max, max((b * w for b, w in config.speculative_shapes), default=slots))
 
 
 def _max_absorb_tokens(config: PreparationConfig, slots: int) -> int:
@@ -135,14 +153,19 @@ def _max_absorb_tokens(config: PreparationConfig, slots: int) -> int:
 
 def _decode_batch_capacities(config: PreparationConfig, slots: int) -> tuple[int, ...]:
     """Return sorted distinct batch sizes that run MTP draft proposals."""
-    batches = sorted({b for b, w in config.speculative_shapes if w > 1})
-    return tuple(batches) if batches else (slots,)
+    batches = {b for b, w in config.speculative_shapes if w > 1}
+    batches.update(b for enabled, b, w, _ in getattr(config, "mixed_shapes", ()) if enabled and w > 1)
+    return tuple(sorted(batches)) if batches else (slots,)
 
 
 def _absorb_capacities(config: PreparationConfig, slots: int) -> tuple[int, ...]:
-    """Return sorted distinct token counts absorbed by MTP across prefill and speculative graphs."""
+    """Return sorted distinct token counts absorbed by MTP across prefill, speculative, and mixed graphs."""
     caps = set(config.prefill_capacities)
     caps.update(b * w for b, w in config.speculative_shapes)
+    for enabled, b, w, p in getattr(config, "mixed_shapes", ()):
+        if enabled:
+            caps.add(b * w)
+            caps.add(p)
     return tuple(sorted(caps)) if caps else (slots,)
 
 
@@ -152,9 +175,12 @@ def _uses_vocabulary_parallel_sampling(config: PreparationConfig, world_size: in
 
 
 def _vocabulary_gather_rows(config: PreparationConfig, slots: int, *, world_size: int) -> int:
-    """Return max rows gathered over the full-vocabulary channel (prefill/decode/resume vs speculative)."""
+    """Return max rows gathered over the full-vocabulary channel (prefill/decode/resume/mixed vs speculative)."""
     if _uses_vocabulary_parallel_sampling(config, world_size):
-        return slots
+        return max(
+            slots,
+            max((b + 1 for _, b, w, _ in getattr(config, "mixed_shapes", ()) if w == 1), default=slots),
+        )
     return _sample_rows(config, slots)
 
 
@@ -209,8 +235,8 @@ def _speculative_sampling_collectives(
 
 
 def _uses_prefill_dma(config: PreparationConfig) -> bool:
-    """True when single-host prefill chunks reach the PCIe DMA all-reduce threshold."""
-    return config.prefill_chunk_size >= DMA_PREFILL_TOKENS
+    """True when single-host prefill or mixed chunks reach the PCIe DMA all-reduce threshold."""
+    return max(config.prefill_chunk_size, getattr(config, "mixed_max_decoder_tokens", 0)) >= DMA_PREFILL_TOKENS
 
 
 def _one_shot_all_reduce_tokens(
@@ -222,15 +248,26 @@ def _one_shot_all_reduce_tokens(
     """Return the token bound for the one-shot all-reduce channel."""
     sample_rows = _sample_rows(config, slots)
     max_absorb_tokens = _max_absorb_tokens(config, slots)
+    mixed_one_shot = max(
+        (
+            _mixed_decoder_tokens(b, w, p)
+            for _, b, w, p in getattr(config, "mixed_shapes", ())
+            if not uses_prefill_dma or _mixed_decoder_tokens(b, w, p) < DMA_PREFILL_TOKENS
+        ),
+        default=0,
+    )
     if uses_prefill_dma:
-        return one_shot_all_reduce_tokens(
-            decode_tokens=sample_rows,
-            prefill_capacities=config.prefill_capacities,
-            dma_threshold=DMA_PREFILL_TOKENS,
-            draft_tokens=max_absorb_tokens,
-            extra_tokens=slots,
+        return max(
+            mixed_one_shot,
+            one_shot_all_reduce_tokens(
+                decode_tokens=sample_rows,
+                prefill_capacities=config.prefill_capacities,
+                dma_threshold=DMA_PREFILL_TOKENS,
+                draft_tokens=max_absorb_tokens,
+                extra_tokens=slots,
+            ),
         )
-    return max(config.prefill_chunk_size, sample_rows, max_absorb_tokens, slots)
+    return max(config.prefill_chunk_size, sample_rows, max_absorb_tokens, slots, mixed_one_shot)
 
 
 def _prefill_collective_runtime(tokens: int, collective, prefill_collective):
@@ -270,7 +307,7 @@ def _collective_runtimes(
     ipc = None if core_storage is None else core_storage.peer_storage
     sample_rows = _sample_rows(config, slots)
     vocab_gather_rows = _vocabulary_gather_rows(config, slots, world_size=world_size)
-    max_tokens = max(config.prefill_chunk_size, sample_rows)
+    max_tokens = max(config.prefill_chunk_size, sample_rows, getattr(config, "mixed_max_decoder_tokens", 0))
     vision_tokens = _vision_all_reduce_tokens(config, model_cfg)
     if coordinator is not None and coordinator.spans_hosts:
         one_shot_tokens = _one_shot_all_reduce_tokens(config, slots, uses_prefill_dma=True)
@@ -362,6 +399,28 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def gdp_quantization(self) -> str | None:
         return self.parameters.gdp_quantization.gdp_quantization
+
+    @property
+    def mixed_prefill(self) -> bool:
+        return self.parameters.mixed_prefill.enabled
+
+    @property
+    def mixed_shapes(self) -> tuple[tuple[bool, int, int, int], ...]:
+        spec = self.parameters.speculation if self.mtp else None
+        return mixed_catalog_shapes(
+            self.parameters.mixed_prefill,
+            max_concurrency=self.max_active,
+            prefill_chunk=self.prefill_chunk_size,
+            speculation=spec,
+        )
+
+    @property
+    def mixed_max_tokens(self) -> int:
+        return max((mixed_token_capacity(b, w, p) for _, b, w, p in self.mixed_shapes), default=0)
+
+    @property
+    def mixed_max_decoder_tokens(self) -> int:
+        return max((_mixed_decoder_tokens(b, w, p) for _, b, w, p in self.mixed_shapes), default=0)
 
     @property
     def mtp(self) -> bool:
@@ -489,9 +548,19 @@ class BatchInputs:
     token_ids: torch.Tensor
     page_tables: torch.Tensor
     sample_enabled: torch.Tensor
+    prefill_row: torch.Tensor | None = field(default=None, kw_only=True)
+    steering_scales: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
-    def allocate(cls, tokens: int, blocks: int, device: torch.device, *, capacity: int = 4) -> BatchInputs:
+    def allocate(
+        cls,
+        tokens: int,
+        blocks: int,
+        device: torch.device,
+        *,
+        capacity: int = 4,
+        mixed: bool = False,
+    ) -> BatchInputs:
         if any(type(v) is not int or v <= 0 for v in (tokens, blocks)):
             raise ValueError("Mistral 5 upload capacities require positive token and page counts")
         return cls(
@@ -503,10 +572,15 @@ class BatchInputs:
             torch.zeros(tokens, dtype=torch.int64, device=device),
             torch.full((capacity, blocks), -1, dtype=torch.int32, device=device),
             torch.zeros(capacity, dtype=torch.int32, device=device),
+            prefill_row=torch.full((1,), -1, dtype=torch.int32, device=device) if mixed else None,
         )
 
     def buffers(self) -> dict[str, torch.Tensor]:
-        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+        return {
+            name: value
+            for name in self.__dataclass_fields__
+            if (value := getattr(self, name)) is not None
+        }
 
 
 @dataclass(frozen=True)
@@ -1204,6 +1278,44 @@ class _SpeculativeContext:
     def verify_scratch_for(self, tokens: int) -> DecoderScratch:
         return self.shared_verify_scratch.rows(tokens, logit_rows=tokens)
 
+    def run_mtp_draft_step(
+        self,
+        batch: int,
+        tokens: torch.Tensor,
+        hidden: torch.Tensor,
+        positions: torch.Tensor,
+        page_tables: torch.Tensor,
+        active_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one MTP decode step on the lane sized to ``batch`` without host syncs."""
+        mtp = self.mtp
+        d = mtp.decode_lane(batch)
+        src_pages = int(page_tables.shape[1])
+        meta = MTPMetadata.for_decode_batch(positions, page_tables, active_mask=active_mask)
+
+        d.token_ids[:batch].copy_(tokens)
+        d.input_hidden[:batch].copy_(hidden)
+        d.metadata.positions[:batch].copy_(meta.positions)
+        d.metadata.slot_mapping[:batch].copy_(meta.slot_mapping)
+        d.metadata.cache_lengths[:batch].copy_(meta.cache_lengths)
+        d.metadata.page_table[:batch, :src_pages].copy_(meta.page_table)
+        if src_pages < d.max_pages:
+            d.metadata.page_table[:batch, src_pages:].fill_(-1)
+        if batch < d.rows:
+            d.token_ids[batch:].zero_()
+            d.input_hidden[batch:].zero_()
+            d.metadata.positions[batch:].fill_(-1)
+            d.metadata.slot_mapping[batch:].fill_(-1)
+            d.metadata.cache_lengths[batch:].zero_()
+            d.metadata.page_table[batch:].fill_(-1)
+
+        d.run_full(compute_logits=True)
+        assert d.logits is not None
+        if not self.vocabulary_parallel and mtp.vocab_all_gather is not None:
+            full_logits = mtp.vocab_all_gather(d.logits, mtp.full_logits_buffer(d.rows))
+            return d.output_hidden[:batch].clone(), full_logits[:batch]
+        return d.output_hidden[:batch].clone(), d.logits[:batch]
+
     def conv_state_for_batch(self, batch: int, max_width: int) -> ConvSpeculativeState:
         existing = self.conv_states_by_batch.get(batch)
         if existing is not None:
@@ -1224,6 +1336,431 @@ class _SpeculativeContext:
         return state
 
 
+def _register_gdp_commit_task(
+    decoder: PreparedMistral5Decoder,
+    gdp_meta,
+    conv_state: ConvSpeculativeState,
+    *,
+    stream_overlap: bool,
+    device: torch.device,
+) -> side_streams.Task | None:
+    """Register optional low-priority side-stream task for multi-layer GDP commit + conv rollback."""
+    if not stream_overlap or device.type != "cuda":
+        return None
+
+    def _run_commit_and_rollback(
+        inputs,
+        _outputs,
+        _dec=decoder,
+        _gdp=gdp_meta,
+        _conv=conv_state,
+    ):
+        emitted_in = inputs[0]
+        _dec.commit_gdp_speculation(
+            source_state_indices=_gdp.initial_state_indices,
+            accepted_lens=emitted_in,
+            num_seqs=_gdp.num_seqs,
+            final_state_indices=_gdp.final_state_indices,
+        )
+        _conv.rollback_speculative_tail(
+            _gdp.initial_state_indices,
+            emitted_in,
+            _gdp.num_seqs,
+            final_state_indices=_gdp.final_state_indices,
+        )
+
+    return side_streams.register(_run_commit_and_rollback, "mistral5-spec-state", device, low_priority=True)
+
+
+class _SpeculativeSamplingOps:
+    """Shared TP-sharded or full-vocabulary MTP draft proposal, target verification, and commit."""
+
+    def __init__(
+        self,
+        ctx: _SpeculativeContext,
+        batch: int,
+        width: int,
+        name: str,
+        *,
+        slots: torch.Tensor,
+        gens: torch.Tensor,
+        live: torch.Tensor,
+        limits: torch.Tensor,
+        logits: torch.Tensor | None,
+        local_logits: torch.Tensor | None,
+        completion: CompletionOutputs,
+        row_offsets: torch.Tensor | None = None,
+        grammar_delivery: bool = True,
+    ) -> None:
+        self.ctx = ctx
+        self.batch = batch
+        self.width = width
+        self.vocabulary_parallel = ctx.vocabulary_parallel
+        device = ctx.pool.backing.device
+        vocab = ctx.requests.vocab_size
+        self.local_vocab = ctx.weights.config.local_vocab_size(ctx.weights.shard) if self.vocabulary_parallel else vocab
+
+        drafts_example = torch.zeros((batch, width - 1), dtype=torch.int64, device=device)
+        candidates_example = torch.zeros((batch, width), dtype=torch.int64, device=device)
+        valid_example = torch.zeros((batch, width - 1), dtype=torch.bool, device=device)
+        seed_example = torch.zeros((batch,), dtype=torch.int64, device=device)
+        offset_example = torch.zeros((batch,), dtype=torch.int64, device=device)
+        row_args = (ctx.requests, slots, gens, live)
+
+        self.sharded_proposal: PreparedVocabularySoftmax | None = None
+        self.sharded_logprobs: PreparedVocabularyParallelLogprobs | None = None
+        self._has_raw_lse = False
+        commit_extra = {} if grammar_delivery else {"grammar_delivery": False}
+        if self.vocabulary_parallel:
+            self.sampling_layouts: dict[str, dict[str, tuple[tuple[int, ...], torch.dtype]]] = {}
+            assert local_logits is not None
+            local_vocab = self.local_vocab
+            start = ctx.weights.shard.rank * local_vocab
+            logits_bw = local_logits.view(batch, width, local_vocab)
+            probs_example = torch.zeros((batch, width - 1, local_vocab), dtype=torch.float32, device=device)
+            draft_norm_stats_example = torch.zeros(
+                (batch, width - 1, NORM_STATS_WORDS), dtype=torch.float32, device=device
+            )
+            target_probs_example = torch.empty((batch, width, local_vocab), dtype=torch.float32, device=device)
+            target_valid_example = torch.empty((batch, width), dtype=torch.bool, device=device)
+            target_norm_stats_example = torch.empty(
+                (batch, width, NORM_STATS_WORDS), dtype=torch.float32, device=device
+            )
+            raw_lse_example = (
+                torch.empty((batch, width), dtype=torch.float32, device=device)
+                if completion.logprobs is not None
+                else None
+            )
+            self._has_raw_lse = raw_lse_example is not None
+            sharded_options = dict(
+                start=start,
+                runtime=ctx.sampling_runtime,
+                session=ctx.session,
+                coordinator=ctx.coordinator,
+                token_limits=limits,
+            )
+            self.proposals: tuple[PreparedDraftDistribution, ...] = ()
+            if width > 1:
+                assert ctx.mtp._decode.logits is not None
+                draft_logits_example = ctx.mtp._decode.logits[:batch, None, :].expand(batch, width - 1, -1)
+                self.sharded_proposal = PreparedVocabularySoftmax(
+                    draft_logits_example,
+                    probs_example,
+                    valid_example,
+                    *row_args,
+                    drafts_example,
+                    seeds=seed_example,
+                    offsets=offset_example,
+                    tokens=drafts_example,
+                    norm_stats=draft_norm_stats_example,
+                    name=f"{name}.proposal",
+                    **sharded_options,
+                )
+                self.sharded_proposal.prepare()
+            eff_offsets = (
+                row_offsets
+                if grammar_delivery and getattr(ctx.requests, "grammar_delivery", None) is not None
+                else None
+            )
+            self.target_dist = PreparedVocabularySoftmax(
+                logits_bw,
+                target_probs_example,
+                target_valid_example,
+                *row_args,
+                drafts_example,
+                apply_filters=sampling_policy_uses_filters(RECIPE.sampling_defaults),
+                norm_stats=target_norm_stats_example,
+                raw_lse=raw_lse_example,
+                logprob_requested=completion.requested if raw_lse_example is not None else None,
+                row_offsets=eff_offsets,
+                name=f"{name}.target",
+                **sharded_options,
+            )
+            self.target_dist.prepare()
+            self.verify_op = PreparedVocabularyBlockVerification(
+                probs_example,
+                drafts_example,
+                target_probs_example,
+                *row_args,
+                rng=ctx.rng,
+                draft_valid=valid_example,
+                target_valid=target_valid_example,
+                draft_norm_stats=draft_norm_stats_example,
+                target_norm_stats=target_norm_stats_example,
+                name=f"{name}.verification",
+                **sharded_options,
+            )
+            self.verify_op.prepare()
+            self.sharded_logprobs = PreparedVocabularyParallelLogprobs(
+                logits_bw,
+                completion,
+                *row_args[1:],
+                ctx.frame,
+                vocabulary=vocab,
+                offset=start,
+                runtime=ctx.logprob_runtime,
+                session=ctx.session,
+                coordinator=ctx.coordinator,
+                name=f"{name}.logprobs",
+                raw_lse=raw_lse_example,
+            )
+            self.commit_op = PreparedSpeculativeCommit(
+                ctx.requests,
+                self.verify_op.output,
+                candidates_example,
+                *row_args[1:],
+                completion,
+                ctx.frame,
+                ctx.sequence,
+                logprobs=self.sharded_logprobs,
+                rng=ctx.rng,
+                token_limits=limits,
+                **commit_extra,
+            )
+            self.commit_op.prepare()
+            if self.sharded_proposal is not None:
+                self.sharded_proposal.functional(session=ctx.session)
+            self.target_dist.functional(session=ctx.session)
+            self.verify_op.functional(session=ctx.session)
+            self.commit_op.functional(session=ctx.session)
+        else:
+            self.sampling_layouts = {
+                "target": PreparedSpeculativeDistributions.scratch_layout(batch, width, vocab),
+                "verify": PreparedStochasticVerification.scratch_layout(batch, width, vocab),
+            }
+            if width > 1:
+                self.sampling_layouts["proposal"] = PreparedDraftDistribution.scratch_layout(batch, 1, vocab)
+
+            draft_logits_example = torch.zeros((batch, 1, vocab), dtype=torch.float32, device=device)
+            probs_example = torch.zeros((batch, width - 1, vocab), dtype=torch.float32, device=device)
+            sampled_example = torch.zeros((batch,), dtype=torch.int64, device=device)
+            sampling_scratch = self.allocate_scratch(device)
+
+            assert logits is not None
+            logits_bw = logits.view(batch, width, vocab)
+            target_kwargs = (
+                {"row_offsets": row_offsets}
+                if grammar_delivery and row_offsets is not None
+                else {"grammar_delivery": False}
+            )
+            self.target_dist = PreparedSpeculativeDistributions(
+                logits_bw,
+                *row_args,
+                drafts_example,
+                token_limits=limits,
+                workspace=sampling_scratch["target"],
+                **target_kwargs,
+            )
+            self.proposals = tuple(
+                PreparedDraftDistribution(
+                    draft_logits_example,
+                    *row_args,
+                    drafts_example,
+                    prefix_offset=step,
+                    seed=seed_example,
+                    offset=offset_example,
+                    sampled=sampled_example,
+                    workspace=sampling_scratch["proposal"],
+                )
+                for step in range(width - 1)
+            )
+            self.target_dist.prepare()
+            for proposal in self.proposals:
+                proposal.prepare()
+            self.verify_op = PreparedStochasticVerification(
+                probs_example,
+                drafts_example,
+                self.target_dist.probabilities,
+                *row_args,
+                rng=ctx.rng,
+                draft_valid=valid_example,
+                target_valid=self.target_dist.valid,
+                token_limits=limits,
+                workspace=sampling_scratch["verify"],
+            )
+            self.verify_op.prepare()
+            prepare_sampling_broadcasts(
+                self.proposals,
+                self.verify_op,
+                collectives=ctx.collectives,
+                session=ctx.session,
+                name=name,
+            )
+            self.commit_op = PreparedSpeculativeCommit(
+                ctx.requests,
+                self.verify_op.output,
+                candidates_example,
+                slots,
+                gens,
+                live,
+                completion,
+                ctx.frame,
+                ctx.sequence,
+                logits=logits_bw,
+                rng=ctx.rng,
+                token_limits=limits,
+                **commit_extra,
+            )
+            self.commit_op.prepare()
+            self.target_dist.functional(session=ctx.session)
+            for proposal in self.proposals:
+                proposal.functional(session=ctx.session)
+            self.verify_op.functional(session=ctx.session)
+            self.commit_op.functional(session=ctx.session)
+
+    def allocate_scratch(self, device: torch.device) -> dict[str, dict[str, torch.Tensor]]:
+        return {
+            role: {
+                key: torch.empty(shape, dtype=dtype, device=device)
+                for key, (shape, dtype) in layout.items()
+            }
+            for role, layout in self.sampling_layouts.items()
+        }
+
+    def propose(
+        self,
+        *,
+        slots: torch.Tensor,
+        safe: torch.Tensor,
+        active: torch.Tensor,
+        before: torch.Tensor,
+        pending: torch.Tensor,
+        limits: torch.Tensor,
+        previous: torch.Tensor,
+        scratch: dict[str, dict[str, torch.Tensor]],
+    ):
+        ctx = self.ctx
+        b, w = self.batch, self.width
+        vocab = ctx.requests.vocab_size
+        device = slots.device
+        slot_ids = torch.arange(ctx.requests.capacity, device=device)
+
+        base_offset = torch.where(
+            ctx.draft_generation[safe] == ctx.requests.generation[safe],
+            ctx.draft_offset[safe],
+            0,
+        )
+        seed = ctx.requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
+        drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=device)
+        probabilities = torch.zeros((b, w - 1, self.local_vocab), dtype=torch.float32, device=device)
+        valid = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
+        draft_norm_stats = (
+            torch.zeros((b, w - 1, NORM_STATS_WORDS), dtype=torch.float32, device=device)
+            if self.vocabulary_parallel
+            else None
+        )
+        gates = None
+        if self.vocabulary_parallel and self.sharded_proposal is not None:
+            gates = self.sharded_proposal.prepare_proposal_step_gates(limits, valid=valid, tokens=drafts)
+        else:
+            sampled = torch.zeros_like(before)
+
+        draft_hidden = previous
+        for step in range(w - 1):
+            proposing = active & (step < limits - 1)
+            raw_token = pending if step == 0 else drafts[:, step - 1]
+            token = torch.where(proposing, raw_token, 0)
+            draft_pos = before - 1 + step
+            draft_hidden, draft_logits = ctx.run_mtp_draft_step(
+                b,
+                token,
+                draft_hidden,
+                draft_pos,
+                ctx.draft_tables[safe],
+                proposing,
+            )
+            if self.vocabulary_parallel:
+                assert self.sharded_proposal is not None
+                self.sharded_proposal.run_step(
+                    step,
+                    draft_logits[:, None, :].expand(b, w - 1, -1),
+                    drafts,
+                    seeds=seed,
+                    offsets=base_offset,
+                    tokens=drafts,
+                    probabilities=probabilities,
+                    valid=valid,
+                    norm_stats=draft_norm_stats,
+                    token_limits=limits,
+                    step_gates=gates,
+                )
+            else:
+                self.proposals[step].run(
+                    scratch["proposal"],
+                    draft_logits.view(b, 1, vocab),
+                    candidates=drafts,
+                    seed=seed,
+                    offset=base_offset + 4 * step,
+                    sampled=sampled,
+                )
+                probabilities[:, step].copy_(scratch["proposal"]["probabilities"][:, 0])
+                drafts[:, step].copy_(sampled)
+                valid[:, step].copy_(scratch["proposal"]["valid"][:, 0] & proposing)
+
+        match = active[None, :] & (slots[None, :] == slot_ids[:, None])
+        matched = match.any(1)
+        base = torch.where(match, base_offset[None, :], 0).sum(1)
+        ctx.draft_offset.copy_(torch.where(matched, base + 4 * (w - 1), ctx.draft_offset))
+        ctx.draft_generation.copy_(torch.where(matched, ctx.requests.generation, ctx.draft_generation))
+        candidates = torch.cat((pending[:, None], drafts), dim=1)
+        return candidates, drafts, probabilities, valid, draft_norm_stats
+
+    def verify_and_commit(
+        self,
+        verify_logits: torch.Tensor,
+        *,
+        candidates: torch.Tensor,
+        drafts: torch.Tensor,
+        probabilities: torch.Tensor,
+        valid: torch.Tensor,
+        draft_norm_stats: torch.Tensor | None,
+        limits: torch.Tensor,
+        scratch: dict[str, dict[str, torch.Tensor]],
+        cu_i32: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        b, w = self.batch, self.width
+        vocab = self.ctx.requests.vocab_size
+        device = verify_logits.device
+        gd = getattr(self.target_dist, "grammar_delivery", None)
+        row_offset_kw = {"row_offsets": cu_i32} if (gd is not None and cu_i32 is not None) else {}
+        if self.vocabulary_parallel:
+            logits_bw = verify_logits.view(b, w, self.local_vocab)
+            target_norm_stats = torch.empty((b, w, NORM_STATS_WORDS), dtype=torch.float32, device=device)
+            raw_lse = torch.empty((b, w), dtype=torch.float32, device=device) if self._has_raw_lse else None
+            target_probs, target_valid, _ = self.target_dist.run(
+                logits_bw,
+                drafts,
+                norm_stats=target_norm_stats,
+                token_limits=limits,
+                raw_lse=raw_lse,
+                **row_offset_kw,
+            )
+            acceptance = self.verify_op.run(
+                probabilities,
+                drafts,
+                target_probs,
+                valid,
+                target_valid,
+                token_limits=limits,
+                draft_norm_stats=draft_norm_stats,
+                target_norm_stats=target_norm_stats,
+            )
+            committed = self.commit_op(logits_bw, acceptance=acceptance, inputs=candidates, raw_lse=raw_lse)
+        else:
+            logits_bw = verify_logits.view(b, w, vocab)
+            self.target_dist.run(scratch["target"], logits_bw, candidates=drafts, **row_offset_kw)
+            acceptance = self.verify_op.run(
+                scratch["verify"],
+                probabilities,
+                scratch["target"]["probabilities"],
+                scratch["target"]["valid"],
+                drafts=drafts,
+                draft_valid=valid,
+            )
+            committed = self.commit_op(logits_bw, acceptance=acceptance, inputs=candidates)
+        return committed.emitted_count.to(torch.int32)
+
+
 class _PreparedSpeculativeRound:
     """Propose up to ``width - 1`` MTP drafts, verify with target backbone, and commit exact hybrid state."""
 
@@ -1235,9 +1772,7 @@ class _PreparedSpeculativeRound:
         self.vocabulary_parallel = ctx.vocabulary_parallel
         device = ctx.pool.backing.device
         blocks = int(ctx.inputs.page_tables.shape[1])
-        vocab = ctx.requests.vocab_size
         cfg = ctx.weights.config
-        self.local_vocab = cfg.local_vocab_size(ctx.weights.shard) if self.vocabulary_parallel else vocab
 
         self.gdp_records = GDPMultiLayerRecords.allocate(
             cfg.num_gdp_blocks,
@@ -1295,301 +1830,34 @@ class _PreparedSpeculativeRound:
             name=f"{name}.validation",
         )
         self.validation.functional(session=ctx.session)
-
-        drafts_example = torch.zeros((batch, width - 1), dtype=torch.int64, device=device)
-        candidates_example = torch.zeros((batch, width), dtype=torch.int64, device=device)
-        valid_example = torch.zeros((batch, width - 1), dtype=torch.bool, device=device)
-        seed_example = torch.zeros((batch,), dtype=torch.int64, device=device)
-        offset_example = torch.zeros((batch,), dtype=torch.int64, device=device)
-        row_args = (
-            ctx.requests,
-            ctx.inputs.row_slot_ids[:batch],
-            ctx.inputs.row_generations[:batch],
-            ctx.inputs.live_rows,
+        self.ops = _SpeculativeSamplingOps(
+            ctx,
+            batch,
+            width,
+            name,
+            slots=ctx.inputs.row_slot_ids[:batch],
+            gens=ctx.inputs.row_generations[:batch],
+            live=ctx.inputs.live_rows,
+            limits=ctx.inputs.query_lengths[:batch],
+            logits=self.verify_decoder.scratch.logits,
+            local_logits=self.verify_decoder.scratch.local_logits,
+            completion=ctx.completion,
+            row_offsets=self.verify_metadata.gdp.query_start_loc[:batch],
+            grammar_delivery=True,
         )
-        limits = ctx.inputs.query_lengths[:batch]
-
-        self.sharded_proposal: PreparedVocabularySoftmax | None = None
-        self.sharded_logprobs: PreparedVocabularyParallelLogprobs | None = None
-        self._has_raw_lse = False
-        if self.vocabulary_parallel:
-            self.sampling_layouts = {}
-            assert self.verify_decoder.scratch.local_logits is not None
-            local_vocab = self.local_vocab
-            start = ctx.weights.shard.rank * local_vocab
-            logits_bw = self.verify_decoder.scratch.local_logits.view(batch, width, local_vocab)
-            probs_example = torch.zeros((batch, width - 1, local_vocab), dtype=torch.float32, device=device)
-            draft_norm_stats_example = torch.zeros(
-                (batch, width - 1, NORM_STATS_WORDS), dtype=torch.float32, device=device
-            )
-            target_probs_example = torch.empty((batch, width, local_vocab), dtype=torch.float32, device=device)
-            target_valid_example = torch.empty((batch, width), dtype=torch.bool, device=device)
-            target_norm_stats_example = torch.empty(
-                (batch, width, NORM_STATS_WORDS), dtype=torch.float32, device=device
-            )
-            raw_lse_example = (
-                torch.empty((batch, width), dtype=torch.float32, device=device)
-                if ctx.completion.logprobs is not None
-                else None
-            )
-            self._has_raw_lse = raw_lse_example is not None
-            sharded_options = dict(
-                start=start,
-                runtime=ctx.sampling_runtime,
-                session=ctx.session,
-                coordinator=ctx.coordinator,
-                token_limits=limits,
-            )
-            self.proposals = ()
-            if width > 1:
-                assert ctx.mtp._decode.logits is not None
-                draft_logits_example = ctx.mtp._decode.logits[:batch, None, :].expand(batch, width - 1, -1)
-                self.sharded_proposal = PreparedVocabularySoftmax(
-                    draft_logits_example,
-                    probs_example,
-                    valid_example,
-                    *row_args,
-                    drafts_example,
-                    seeds=seed_example,
-                    offsets=offset_example,
-                    tokens=drafts_example,
-                    norm_stats=draft_norm_stats_example,
-                    name=f"{name}.proposal",
-                    **sharded_options,
-                )
-                self.sharded_proposal.prepare()
-            row_offsets = (
-                self.verify_metadata.gdp.query_start_loc[:batch]
-                if getattr(ctx.requests, "grammar_delivery", None) is not None
-                else None
-            )
-            self.target_dist = PreparedVocabularySoftmax(
-                logits_bw,
-                target_probs_example,
-                target_valid_example,
-                *row_args,
-                drafts_example,
-                apply_filters=sampling_policy_uses_filters(RECIPE.sampling_defaults),
-                norm_stats=target_norm_stats_example,
-                raw_lse=raw_lse_example,
-                logprob_requested=ctx.completion.requested if raw_lse_example is not None else None,
-                row_offsets=row_offsets,
-                name=f"{name}.target",
-                **sharded_options,
-            )
-            self.target_dist.prepare()
-            self.verify_op = PreparedVocabularyBlockVerification(
-                probs_example,
-                drafts_example,
-                target_probs_example,
-                *row_args,
-                rng=ctx.rng,
-                draft_valid=valid_example,
-                target_valid=target_valid_example,
-                draft_norm_stats=draft_norm_stats_example,
-                target_norm_stats=target_norm_stats_example,
-                name=f"{name}.verification",
-                **sharded_options,
-            )
-            self.verify_op.prepare()
-            self.sharded_logprobs = PreparedVocabularyParallelLogprobs(
-                logits_bw,
-                ctx.completion,
-                *row_args[1:],
-                ctx.frame,
-                vocabulary=vocab,
-                offset=start,
-                runtime=ctx.logprob_runtime,
-                session=ctx.session,
-                coordinator=ctx.coordinator,
-                name=f"{name}.logprobs",
-                raw_lse=raw_lse_example,
-            )
-            self.commit_op = PreparedSpeculativeCommit(
-                ctx.requests,
-                self.verify_op.output,
-                candidates_example,
-                *row_args[1:],
-                ctx.completion,
-                ctx.frame,
-                ctx.sequence,
-                logprobs=self.sharded_logprobs,
-                rng=ctx.rng,
-                token_limits=limits,
-            )
-            self.commit_op.prepare()
-            if self.sharded_proposal is not None:
-                self.sharded_proposal.functional(session=ctx.session)
-            self.target_dist.functional(session=ctx.session)
-            self.verify_op.functional(session=ctx.session)
-            self.commit_op.functional(session=ctx.session)
-        else:
-            self.sampling_layouts = {
-                "target": PreparedSpeculativeDistributions.scratch_layout(batch, width, vocab),
-                "verify": PreparedStochasticVerification.scratch_layout(batch, width, vocab),
-            }
-            if width > 1:
-                self.sampling_layouts["proposal"] = PreparedDraftDistribution.scratch_layout(batch, 1, vocab)
-
-            draft_logits_example = torch.zeros((batch, 1, vocab), dtype=torch.float32, device=device)
-            probs_example = torch.zeros((batch, width - 1, vocab), dtype=torch.float32, device=device)
-            sampled_example = torch.zeros((batch,), dtype=torch.int64, device=device)
-            sampling_scratch = self._sampling_scratch(device)
-
-            assert self.verify_decoder.scratch.logits is not None
-            logits_bw = self.verify_decoder.scratch.logits.view(batch, width, vocab)
-
-            self.target_dist = PreparedSpeculativeDistributions(
-                logits_bw,
-                *row_args,
-                drafts_example,
-                token_limits=limits,
-                row_offsets=self.verify_metadata.gdp.query_start_loc[:batch],
-                workspace=sampling_scratch["target"],
-            )
-            self.proposals = tuple(
-                PreparedDraftDistribution(
-                    draft_logits_example,
-                    *row_args,
-                    drafts_example,
-                    prefix_offset=step,
-                    seed=seed_example,
-                    offset=offset_example,
-                    sampled=sampled_example,
-                    workspace=sampling_scratch["proposal"],
-                )
-                for step in range(width - 1)
-            )
-            self.target_dist.prepare()
-            for proposal in self.proposals:
-                proposal.prepare()
-            self.verify_op = PreparedStochasticVerification(
-                probs_example,
-                drafts_example,
-                self.target_dist.probabilities,
-                *row_args,
-                rng=ctx.rng,
-                draft_valid=valid_example,
-                target_valid=self.target_dist.valid,
-                token_limits=limits,
-                workspace=sampling_scratch["verify"],
-            )
-            self.verify_op.prepare()
-            prepare_sampling_broadcasts(
-                self.proposals,
-                self.verify_op,
-                collectives=ctx.collectives,
-                session=ctx.session,
-                name=name,
-            )
-            self.commit_op = PreparedSpeculativeCommit(
-                ctx.requests,
-                self.verify_op.output,
-                candidates_example,
-                ctx.inputs.row_slot_ids[:batch],
-                ctx.inputs.row_generations[:batch],
-                ctx.inputs.live_rows,
-                ctx.completion,
-                ctx.frame,
-                ctx.sequence,
-                logits=logits_bw,
-                rng=ctx.rng,
-                token_limits=limits,
-            )
-            self.commit_op.prepare()
-
-            self.target_dist.functional(session=ctx.session)
-            for proposal in self.proposals:
-                proposal.functional(session=ctx.session)
-            self.verify_op.functional(session=ctx.session)
-            self.commit_op.functional(session=ctx.session)
-
-        self.commit_task: side_streams.Task | None = None
-        if ctx.stream_overlap and device.type == "cuda":
-            verify_dec = self.verify_decoder
-            verify_meta = self.verify_metadata
-            conv_st = self.conv_state
-
-            def _run_commit_and_rollback(
-                inputs,
-                _outputs,
-                _dec=verify_dec,
-                _meta=verify_meta,
-                _conv=conv_st,
-            ):
-                emitted_in = inputs[0]
-                _dec.commit_gdp_speculation(
-                    source_state_indices=_meta.gdp.initial_state_indices,
-                    accepted_lens=emitted_in,
-                    num_seqs=_meta.gdp.num_seqs,
-                    final_state_indices=_meta.gdp.final_state_indices,
-                )
-                _conv.rollback_speculative_tail(
-                    _meta.gdp.initial_state_indices,
-                    emitted_in,
-                    _meta.gdp.num_seqs,
-                    final_state_indices=_meta.gdp.final_state_indices,
-                )
-
-            self.commit_task = side_streams.register(
-                _run_commit_and_rollback,
-                "mistral5-spec-state",
-                device,
-                low_priority=True,
-            )
+        self.commit_task = _register_gdp_commit_task(
+            self.verify_decoder,
+            self.verify_metadata.gdp,
+            self.conv_state,
+            stream_overlap=ctx.stream_overlap,
+            device=device,
+        )
 
     def close(self) -> None:
         """Deregister post-verify side-stream task."""
         if self.commit_task is not None:
             self.commit_task.close()
             self.commit_task = None
-
-    def _sampling_scratch(self, device: torch.device) -> dict[str, dict[str, torch.Tensor]]:
-        return {
-            role: {
-                key: torch.empty(shape, dtype=dtype, device=device)
-                for key, (shape, dtype) in layout.items()
-            }
-            for role, layout in self.sampling_layouts.items()
-        }
-
-    def _run_mtp_draft_step(
-        self,
-        tokens: torch.Tensor,
-        hidden: torch.Tensor,
-        positions: torch.Tensor,
-        page_tables: torch.Tensor,
-        active_mask: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run one MTP decode step on the lane sized to ``self.batch`` without host syncs."""
-        mtp = self.ctx.mtp
-        b = self.batch
-        d = mtp.decode_lane(b)
-        src_pages = int(page_tables.shape[1])
-        meta = MTPMetadata.for_decode_batch(positions, page_tables, active_mask=active_mask)
-
-        d.token_ids[:b].copy_(tokens)
-        d.input_hidden[:b].copy_(hidden)
-        d.metadata.positions[:b].copy_(meta.positions)
-        d.metadata.slot_mapping[:b].copy_(meta.slot_mapping)
-        d.metadata.cache_lengths[:b].copy_(meta.cache_lengths)
-        d.metadata.page_table[:b, :src_pages].copy_(meta.page_table)
-        if src_pages < d.max_pages:
-            d.metadata.page_table[:b, src_pages:].fill_(-1)
-        if b < d.rows:
-            d.token_ids[b:].zero_()
-            d.input_hidden[b:].zero_()
-            d.metadata.positions[b:].fill_(-1)
-            d.metadata.slot_mapping[b:].fill_(-1)
-            d.metadata.cache_lengths[b:].zero_()
-            d.metadata.page_table[b:].fill_(-1)
-
-        d.run_full(compute_logits=True)
-        assert d.logits is not None
-        if not self.vocabulary_parallel and mtp.vocab_all_gather is not None:
-            full_logits = mtp.vocab_all_gather(d.logits, mtp.full_logits_buffer(d.rows))
-            return d.output_hidden[:b].clone(), full_logits[:b]
-        return d.output_hidden[:b].clone(), d.logits[:b]
 
     def _populate_verify_metadata(
         self,
@@ -1681,17 +1949,14 @@ class _PreparedSpeculativeRound:
         ctx = self.ctx
         b, w = self.batch, self.width
         dim = ctx.weights.config.dim
-        vocab = ctx.requests.vocab_size
         device = ctx.inputs.token_ids.device
 
-        scratch = self._sampling_scratch(device)
+        scratch = self.ops.allocate_scratch(device)
         slots = ctx.inputs.row_slot_ids[:b].long()
         safe = slots.clamp(0, ctx.requests.capacity - 1)
         limits = ctx.inputs.query_lengths[:b]
-        slot_ids = torch.arange(ctx.requests.capacity, device=device)
 
         validation, present = self._validate_round(slots, safe, limits)
-
         totals = self.validation(validation)
         active, _, _ = self.validator.begin(totals, present)
         before = ctx.requests.consumed_tokens[safe]
@@ -1701,77 +1966,19 @@ class _PreparedSpeculativeRound:
         state_rows = ctx.inputs.request_state_rows[safe, 0]
         gather_rows(ctx.pool.last_hidden, state_rows, previous)
 
-        base_offset = torch.where(
-            ctx.draft_generation[safe] == ctx.requests.generation[safe],
-            ctx.draft_offset[safe],
-            0,
+        candidates, drafts, probabilities, valid, draft_norm_stats = self.ops.propose(
+            slots=slots,
+            safe=safe,
+            active=active,
+            before=before,
+            pending=pending,
+            limits=limits,
+            previous=previous,
+            scratch=scratch,
         )
-        seed = ctx.requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
-        drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=device)
-        probabilities = torch.zeros((b, w - 1, self.local_vocab), dtype=torch.float32, device=device)
-        valid = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
-        draft_norm_stats = (
-            torch.zeros((b, w - 1, NORM_STATS_WORDS), dtype=torch.float32, device=device)
-            if self.vocabulary_parallel
-            else None
-        )
-        gates = None
-        if self.vocabulary_parallel and self.sharded_proposal is not None:
-            gates = self.sharded_proposal.prepare_proposal_step_gates(limits, valid=valid, tokens=drafts)
-        else:
-            sampled = torch.zeros_like(before)
-
-        draft_hidden = previous
-        for step in range(w - 1):
-            proposing = active & (step < limits - 1)
-            raw_token = pending if step == 0 else drafts[:, step - 1]
-            token = torch.where(proposing, raw_token, 0)
-            draft_pos = before - 1 + step
-            draft_hidden, draft_logits = self._run_mtp_draft_step(
-                token,
-                draft_hidden,
-                draft_pos,
-                ctx.draft_tables[safe],
-                proposing,
-            )
-            if self.vocabulary_parallel:
-                assert self.sharded_proposal is not None
-                self.sharded_proposal.run_step(
-                    step,
-                    draft_logits[:, None, :].expand(b, w - 1, -1),
-                    drafts,
-                    seeds=seed,
-                    offsets=base_offset,
-                    tokens=drafts,
-                    probabilities=probabilities,
-                    valid=valid,
-                    norm_stats=draft_norm_stats,
-                    token_limits=limits,
-                    step_gates=gates,
-                )
-            else:
-                self.proposals[step].run(
-                    scratch["proposal"],
-                    draft_logits.view(b, 1, vocab),
-                    candidates=drafts,
-                    seed=seed,
-                    offset=base_offset + 4 * step,
-                    sampled=sampled,
-                )
-                probabilities[:, step].copy_(scratch["proposal"]["probabilities"][:, 0])
-                drafts[:, step].copy_(sampled)
-                valid[:, step].copy_(scratch["proposal"]["valid"][:, 0] & proposing)
-
-        match = active[None, :] & (slots[None, :] == slot_ids[:, None])
-        matched = match.any(1)
-        base = torch.where(match, base_offset[None, :], 0).sum(1)
-        ctx.draft_offset.copy_(torch.where(matched, base + 4 * (w - 1), ctx.draft_offset))
-        ctx.draft_generation.copy_(torch.where(matched, ctx.requests.generation, ctx.draft_generation))
-
-        candidates = torch.cat((pending[:, None], drafts), dim=1)
         self._populate_verify_metadata(safe, limits, active, before, candidates)
 
-        gd = getattr(self.target_dist, "grammar_delivery", None)
+        gd = getattr(self.ops.target_dist, "grammar_delivery", None)
         cu_i32 = self.verify_metadata.gdp.query_start_loc[:b]
         if gd is not None:
             row_counts = self.verify_metadata.gdp.query_start_loc[1 : b + 1] - cu_i32
@@ -1798,48 +2005,18 @@ class _PreparedSpeculativeRound:
         )
         verify_logits, _ = self.verify_decoder()
         assert verify_logits is not None
-        if self.vocabulary_parallel:
-            logits_bw = verify_logits.view(b, w, self.local_vocab)
-            target_norm_stats = torch.empty((b, w, NORM_STATS_WORDS), dtype=torch.float32, device=device)
-            raw_lse = torch.empty((b, w), dtype=torch.float32, device=device) if self._has_raw_lse else None
-            target_probs, target_valid, _ = self.target_dist.run(
-                logits_bw,
-                drafts,
-                norm_stats=target_norm_stats,
-                token_limits=limits,
-                raw_lse=raw_lse,
-                **({"row_offsets": cu_i32} if gd is not None else {}),
-            )
-            acceptance = self.verify_op.run(
-                probabilities,
-                drafts,
-                target_probs,
-                valid,
-                target_valid,
-                token_limits=limits,
-                draft_norm_stats=draft_norm_stats,
-                target_norm_stats=target_norm_stats,
-            )
-            committed = self.commit_op(logits_bw, acceptance=acceptance, inputs=candidates, raw_lse=raw_lse)
-        else:
-            logits_bw = verify_logits.view(b, w, vocab)
-            self.target_dist.run(
-                scratch["target"],
-                logits_bw,
-                candidates=drafts,
-                **({"row_offsets": cu_i32} if gd is not None else {}),
-            )
-            acceptance = self.verify_op.run(
-                scratch["verify"],
-                probabilities,
-                scratch["target"]["probabilities"],
-                scratch["target"]["valid"],
-                drafts=drafts,
-                draft_valid=valid,
-            )
-            committed = self.commit_op(logits_bw, acceptance=acceptance, inputs=candidates)
+        emitted = self.ops.verify_and_commit(
+            verify_logits,
+            candidates=candidates,
+            drafts=drafts,
+            probabilities=probabilities,
+            valid=valid,
+            draft_norm_stats=draft_norm_stats,
+            limits=limits,
+            scratch=scratch,
+            cu_i32=cu_i32,
+        )
 
-        emitted = committed.emitted_count.to(torch.int32)
         commit_inputs: list[torch.Tensor] | None = None
         commit_outputs: list[torch.Tensor] | None = None
         if self.commit_task is not None:
@@ -1887,6 +2064,830 @@ class _PreparedSpeculativeRound:
         if self.commit_task is not None:
             assert commit_inputs is not None and commit_outputs is not None
             self.commit_task.join(ctx.mtp.pool.key_cache, commit_inputs, commit_outputs)
+
+
+def _inject_mixed_vision(
+    vision_state: VisionState | None,
+    prompt_vision_indices: torch.Tensor | None,
+    prompt_embed: torch.Tensor,
+) -> None:
+    """Inject visual features into the contiguous prompt slice of mixed embeddings."""
+    if vision_state is None or prompt_vision_indices is None:
+        return
+    slot = vision_state.feature_slot.long().clamp(0, vision_state.arena.shape[0] - 1)
+    indices = prompt_vision_indices.long().clamp(0, vision_state.arena.shape[1] - 1)
+    visual = (
+        (prompt_vision_indices >= 0)
+        & (prompt_vision_indices < vision_state.arena.shape[1])
+        & (vision_state.feature_slot >= 0)
+        & (vision_state.feature_slot < vision_state.arena.shape[0])
+    )
+    prompt_embed.copy_(torch.where(visual[:, None], vision_state.arena[slot, indices], prompt_embed))
+
+
+def _absorb_prompt_to_mtp(
+    mtp: PreparedMistral5MTP,
+    draft_tables: torch.Tensor,
+    *,
+    prompt_safe_slot: torch.Tensor,
+    prompt_tokens: torch.Tensor,
+    prompt_final_hidden: torch.Tensor,
+    prompt_previous: torch.Tensor,
+    prompt_active: torch.Tensor,
+    start_pos: torch.Tensor,
+    length: torch.Tensor,
+) -> None:
+    """Absorb shifted ``(token[t+1], hidden[t])`` prompt pairs into MTP KV/index caches."""
+    prefill = int(prompt_tokens.numel())
+    device = prompt_tokens.device
+    skip = (start_pos == 0).long()
+    draft_length = torch.where(prompt_active, (length - skip).clamp_min(0), 0)
+    draft_start = (start_pos - 1).clamp_min(0)
+
+    rows_idx = torch.arange(prefill, dtype=torch.int64, device=device)
+    src_idx = (rows_idx + skip).clamp_max(prefill - 1)
+    shifted_tokens = prompt_tokens[src_idx]
+    shifted_hidden = prompt_final_hidden[(src_idx - 1).clamp_min(0)]
+    shifted_hidden = torch.where(((rows_idx == 0) & (start_pos > 0))[:, None], prompt_previous, shifted_hidden)
+    mtp.absorb_batch(
+        shifted_tokens.unsqueeze(0),
+        shifted_hidden.unsqueeze(0),
+        start_positions=draft_start.view(1),
+        counts=draft_length.view(1).to(torch.int32),
+        page_tables=draft_tables[prompt_safe_slot],
+    )
+
+
+def _validate_mixed_draft_tables(
+    validation: torch.Tensor,
+    *,
+    split,
+    requests: DeviceRequestState,
+    draft_tables: torch.Tensor,
+    pages: torch.Tensor,
+    batch: int,
+    width: int,
+) -> None:
+    """Mark prompt or decode slots invalid when required shifted draft KV pages are missing."""
+    device = requests.generation.device
+    capacity = requests.capacity
+    slot_ids = torch.arange(capacity, device=device)
+    block_ids = torch.arange(draft_tables.shape[1], device=device)
+
+    p_slots = split.prompt_inputs.row_slot_ids[:1].long()
+    p_safe = p_slots.clamp(0, capacity - 1)
+    p_pos = requests.consumed_tokens[p_safe]
+    p_len = split.prompt_inputs.query_lengths[:1].long()
+    p_skip = (p_pos == 0).long()
+    p_draft_len = (p_len - p_skip).clamp_min(0)
+    p_draft_start = (p_pos - 1).clamp_min(0)
+    p_draft_end = p_draft_start + p_draft_len
+    p_pages = draft_tables[p_safe]
+    p_bad = (p_draft_end > draft_tables.shape[1] * PAGE_TOKENS) | (
+        (block_ids < (p_draft_end[:, None] + PAGE_TOKENS - 1) // PAGE_TOKENS)
+        & ((p_pages < 0) | (p_pages >= pages))
+    ).any(1)
+    p_bad_slots = split.prompt_present & ((slot_ids[:, None] == p_slots[None, :]) & p_bad[None, :]).any(1)
+
+    d_slots = split.decode_inputs.row_slot_ids[:batch].long()
+    d_safe = d_slots.clamp(0, capacity - 1)
+    d_pos = requests.consumed_tokens[d_safe]
+    d_lim = split.decode_inputs.query_lengths[:batch].long() if width > 1 else torch.ones_like(d_safe)
+    d_draft_start = (d_pos - 1).clamp_min(0)
+    d_draft_end = d_draft_start + d_lim
+    d_pages = draft_tables[d_safe]
+    d_bad = (d_draft_end > draft_tables.shape[1] * PAGE_TOKENS) | (
+        (block_ids < (d_draft_end[:, None] + PAGE_TOKENS - 1) // PAGE_TOKENS)
+        & ((d_pages < 0) | (d_pages >= pages))
+    ).any(1)
+    d_rows = torch.arange(batch, device=device)
+    d_present = (
+        (d_rows < split.decode_inputs.live_rows)
+        & (d_slots >= 0)
+        & (d_slots < capacity)
+        & (split.decode_inputs.row_generations[:batch] == requests.generation[d_safe])
+        & (requests.status[d_safe] == RUNNING)
+    )
+    d_bad_slots = ((slot_ids[:, None] == d_slots[None, :]) & (d_present & d_bad)[None, :]).any(1)
+    validation[0, :capacity].add_(p_bad_slots | d_bad_slots)
+
+
+def _populate_mixed_metadata(
+    meta: Mistral5Metadata,
+    *,
+    prompt_meta,
+    decode_active: torch.Tensor,
+    decode_limits: torch.Tensor,
+    decode_before: torch.Tensor,
+    decode_state_rows: torch.Tensor,
+    decode_pages: torch.Tensor,
+    decode_candidates: torch.Tensor,
+    decode_live_rows: torch.Tensor,
+    width: int,
+) -> None:
+    """Populate bound mixed ``Mistral5Metadata`` with disjoint decode/verify and prompt slices."""
+    assert isinstance(meta.gdp, MixedGDPMetadata)
+    device = meta.token_ids.device
+    batch = int(decode_active.numel())
+    decode_cap = meta.gdp.decode_tokens
+    prompt_offset = meta.gdp.prompt_offset
+    prefill = meta.gdp.prompt_tokens
+    total_tokens = meta.gdp.total_tokens
+    blocks = int(meta.sparse_mqa.page_table.shape[1])
+
+    d_lengths = torch.where(decode_active, decode_limits, 0).to(torch.int32)
+    d_ends = d_lengths.cumsum(0, dtype=torch.int32)
+    d_starts = d_ends - d_lengths
+    d_is_fresh = decode_before == 0
+
+    meta.gdp.decode.query_start_loc[0].zero_()
+    meta.gdp.decode.query_start_loc[1:].copy_(d_ends)
+    meta.gdp.decode.state_slot_ids.copy_(torch.where(decode_active, decode_state_rows, -1))
+    meta.gdp.decode.state_is_fresh.copy_(d_is_fresh)
+    meta.gdp.decode.num_accepted_tokens.fill_(1)
+    meta.gdp.decode.initial_state_indices.copy_(torch.where(decode_active & ~d_is_fresh, decode_state_rows, 0))
+    meta.gdp.decode.final_state_indices.copy_(torch.where(decode_active, decode_state_rows, 0))
+    meta.gdp.decode.num_seqs.copy_(decode_live_rows.clamp(0, batch))
+    meta.gdp.decode.num_tokens.copy_(d_ends[-1:])
+
+    p_len = prompt_meta.lengths[:1].to(torch.int32)
+    p_active = p_len > 0
+    p_start = prompt_meta.starts[0]
+    p_fresh = p_start == 0
+    p_state = prompt_meta.state_rows[:1]
+
+    meta.gdp.prompt.query_start_loc[0].zero_()
+    meta.gdp.prompt.query_start_loc[1:].copy_(p_len)
+    meta.gdp.prompt.state_slot_ids.copy_(torch.where(p_active, p_state, -1))
+    meta.gdp.prompt.state_is_fresh.copy_(p_fresh.view(1))
+    meta.gdp.prompt.num_accepted_tokens.fill_(1)
+    meta.gdp.prompt.initial_state_indices.copy_(torch.where(p_active & ~p_fresh.view(1), p_state, 0))
+    meta.gdp.prompt.final_state_indices.copy_(torch.where(p_active, p_state, 0))
+    meta.gdp.prompt.num_seqs.copy_(p_active.to(torch.int32))
+    meta.gdp.prompt.num_tokens.copy_(p_len)
+    meta.gdp.live_tokens.copy_(torch.where(p_active, prompt_offset + p_len, d_ends[-1:]))
+
+    meta.sparse_mqa.page_table[:batch].copy_(decode_pages)
+    meta.sparse_mqa.page_table[batch : batch + 1].copy_(prompt_meta.page_table[:1])
+
+    d_offsets = torch.arange(decode_cap, dtype=torch.int32, device=device)
+    d_row = (d_offsets[:, None] >= d_ends[None, :]).sum(1).clamp_max(batch - 1)
+    d_col = (d_offsets - d_starts[d_row]).long()
+    d_live = d_offsets < d_ends[-1]
+    d_pos = decode_before[d_row] + d_col
+    d_page_col = (d_pos // PAGE_TOKENS).clamp(0, blocks - 1)
+    d_phys = meta.sparse_mqa.page_table[d_row, d_page_col].to(torch.int64)
+    d_valid = d_live & (d_phys >= 0)
+
+    meta.sparse_mqa.token_page_table.copy_(meta.sparse_mqa.page_table[d_row])
+    meta.sparse_mqa.request_ids[:decode_cap].copy_(d_row.to(torch.int32))
+    meta.sparse_mqa.positions[:decode_cap].copy_(torch.where(d_valid, d_pos, -1))
+    meta.sparse_mqa.slots[:decode_cap].copy_(
+        torch.where(d_valid, d_phys * PAGE_TOKENS + (d_pos % PAGE_TOKENS), -1)
+    )
+    meta.sparse_mqa.cache_lengths[:decode_cap].copy_(torch.where(d_valid, (d_pos + 1).to(torch.int32), 0))
+    flat_src = (d_row.long() * width + d_col).clamp(0, batch * width - 1)
+    meta.token_ids[:decode_cap].copy_(
+        torch.where(d_valid, decode_candidates.reshape(-1)[flat_src], 0).to(torch.int32)
+    )
+
+    if prompt_offset > decode_cap:
+        meta.sparse_mqa.request_ids[decode_cap:prompt_offset].zero_()
+        meta.sparse_mqa.positions[decode_cap:prompt_offset].fill_(-1)
+        meta.sparse_mqa.slots[decode_cap:prompt_offset].fill_(-1)
+        meta.sparse_mqa.cache_lengths[decode_cap:prompt_offset].zero_()
+        meta.token_ids[decode_cap:prompt_offset].zero_()
+
+    p_offsets = torch.arange(prefill, dtype=torch.int64, device=device)
+    p_live = p_offsets < p_len[0].long()
+    p_pos = p_start + p_offsets
+    p_page_col = (p_pos // PAGE_TOKENS).clamp(0, blocks - 1)
+    p_phys = meta.sparse_mqa.page_table[batch].index_select(0, p_page_col).to(torch.int64)
+    p_valid = p_live & (p_phys >= 0)
+
+    meta.sparse_mqa.request_ids[prompt_offset:].fill_(batch)
+    meta.sparse_mqa.positions[prompt_offset:].copy_(torch.where(p_valid, p_pos, -1))
+    meta.sparse_mqa.slots[prompt_offset:].copy_(
+        torch.where(p_valid, p_phys * PAGE_TOKENS + (p_pos % PAGE_TOKENS), -1)
+    )
+    meta.sparse_mqa.cache_lengths[prompt_offset:].copy_(torch.where(p_valid, (p_pos + 1).to(torch.int32), 0))
+    meta.token_ids[prompt_offset:].copy_(torch.where(p_valid, prompt_meta.token_ids[:prefill], 0).to(torch.int32))
+
+    assert meta.logit_row_indices is not None
+    cols = torch.arange(width, dtype=torch.int64, device=device)
+    decode_logit_idx = (d_starts[:, None].long() + cols).clamp(0, decode_cap - 1).reshape(-1)
+    prompt_logit_idx = (prompt_offset + (p_len[0].long() - 1).clamp_min(0)).clamp(0, total_tokens - 1).reshape(1)
+    meta.logit_row_indices[: batch * width].copy_(decode_logit_idx)
+    meta.logit_row_indices[batch * width :].copy_(prompt_logit_idx)
+
+
+class _PreparedMixedTextGeneration:
+    """Width-1 Mistral 5 ``MIXED`` forward combining one prompt chunk with up to ``B - 1`` decode rows."""
+
+    def __init__(
+        self,
+        decoder: PreparedMistral5Decoder,
+        mixed_batch: PreparedMixedBatch,
+        pool: Mistral5StatePool,
+        completion: CompletionOutputs,
+        prompt_completion: CompletionOutputs,
+        decode_completion: CompletionOutputs,
+        frame: torch.Tensor,
+        sequence: torch.Tensor,
+        *,
+        runtime,
+        vocabulary_runtime,
+        coordinator,
+        session,
+        name: str,
+        vision_state: VisionState | None = None,
+    ) -> None:
+        self.decoder = decoder
+        self.mixed_batch = mixed_batch
+        self.pool = pool
+        self.completion = completion
+        self.prompt_completion = prompt_completion
+        self.decode_completion = decode_completion
+        self.frame = frame
+        self.sequence = sequence
+        self.vision_state = vision_state
+        self.batch = mixed_batch.batch
+        self.prefill = mixed_batch.prefill
+        device = mixed_batch.requests.generation.device
+        b = self.batch
+
+        self.validation = PreparedAllReduce(
+            mixed_batch.validation_input,
+            mixed_batch.validation_sum,
+            runtime=runtime,
+            coordinator=coordinator,
+            session=session,
+            name=f"{name}.validation",
+        )
+        self.validation.functional(session=session)
+        self.mixed_batch.functional()
+
+        self._d_slots = torch.full((b,), -1, dtype=torch.int32, device=device)
+        self._d_gens = torch.zeros((b,), dtype=torch.int64, device=device)
+        self._d_live = torch.zeros((1,), dtype=torch.int32, device=device)
+        self._d_sample = torch.zeros((b,), dtype=torch.int32, device=device)
+
+        self._p_slots = torch.full((1,), -1, dtype=torch.int32, device=device)
+        self._p_gens = torch.zeros((1,), dtype=torch.int64, device=device)
+        self._p_live = torch.zeros((1,), dtype=torch.int32, device=device)
+        self._p_sample = torch.zeros((1,), dtype=torch.int32, device=device)
+
+        assert decoder.scratch.logits is not None
+        self.decode_sampler = PreparedSampling(
+            decoder.scratch.logits[:b],
+            mixed_batch.requests,
+            self._d_slots,
+            self._d_gens,
+            self._d_live,
+            decode_completion,
+            frame,
+            sequence,
+            sample_enabled=self._d_sample,
+            grammar_delivery=False,
+        )
+        self.prompt_sampler = PreparedSampling(
+            decoder.scratch.logits[b:],
+            mixed_batch.requests,
+            self._p_slots,
+            self._p_gens,
+            self._p_live,
+            prompt_completion,
+            frame,
+            sequence,
+            sample_enabled=self._p_sample,
+            grammar_delivery=False,
+        )
+        self.decode_sampler.prepare()
+        self.prompt_sampler.prepare()
+        prepare_sampling_broadcast(
+            self.decode_sampler,
+            runtime=vocabulary_runtime,
+            session=session,
+            coordinator=coordinator,
+            name=f"{name}.decode.sampling",
+        )
+        prepare_sampling_broadcast(
+            self.prompt_sampler,
+            runtime=vocabulary_runtime,
+            session=session,
+            coordinator=coordinator,
+            name=f"{name}.prompt.sampling",
+        )
+        self.decode_sampler.functional(session=session)
+        self.prompt_sampler.functional(session=session)
+
+    def forward(
+        self,
+        *,
+        mtp: PreparedMistral5MTP | None = None,
+        draft_tables: torch.Tensor | None = None,
+    ) -> None:
+        b = self.batch
+        dim = self.decoder.config.dim
+        requests = self.mixed_batch.requests
+        device = requests.generation.device
+        meta = self.decoder.metadata
+        assert isinstance(meta.gdp, MixedGDPMetadata)
+
+        split, validation = self.mixed_batch.validate()
+        if draft_tables is not None:
+            _validate_mixed_draft_tables(
+                validation,
+                split=split,
+                requests=requests,
+                draft_tables=draft_tables,
+                pages=self.pool.memory_capacity[1:],
+                batch=b,
+                width=1,
+            )
+        totals = self.validation(validation)
+        prompt_meta, decode_meta = self.mixed_batch.begin_roles(totals, split=split)
+
+        p_in = split.prompt_inputs
+        d_in = split.decode_inputs
+        self._p_slots.copy_(p_in.row_slot_ids[:1])
+        self._p_gens.copy_(p_in.row_generations[:1])
+        self._p_live.copy_(p_in.live_rows)
+        self._p_sample.copy_(p_in.sample_enabled[:1])
+
+        self._d_slots.copy_(d_in.row_slot_ids[:b])
+        self._d_gens.copy_(d_in.row_generations[:b])
+        self._d_live.copy_(d_in.live_rows)
+        self._d_sample.copy_(d_in.sample_enabled[:b])
+
+        d_slots = d_in.row_slot_ids[:b].long()
+        d_safe = d_slots.clamp(0, requests.capacity - 1)
+        d_active = decode_meta.lengths > 0
+        d_before = requests.consumed_tokens[d_safe]
+        d_pending = requests.pending_token[d_safe]
+        d_state_rows = d_in.request_state_rows[d_safe, 0]
+        d_pages = d_in.page_tables[d_safe]
+
+        p_safe = p_in.row_slot_ids[:1].long().clamp(0, requests.capacity - 1)
+        p_active = prompt_meta.lengths[:1] > 0
+
+        prompt_previous: torch.Tensor | None = None
+        decode_previous: torch.Tensor | None = None
+        if mtp is not None:
+            prompt_previous = torch.empty((1, dim), dtype=torch.bfloat16, device=device)
+            gather_rows(
+                self.pool.last_hidden,
+                torch.where(p_active, prompt_meta.state_rows[:1], 0),
+                prompt_previous,
+            )
+            decode_previous = torch.empty((b, dim), dtype=torch.bfloat16, device=device)
+            gather_rows(
+                self.pool.last_hidden,
+                torch.where(d_active, d_state_rows, 0),
+                decode_previous,
+            )
+
+        _populate_mixed_metadata(
+            meta,
+            prompt_meta=prompt_meta,
+            decode_active=d_active,
+            decode_limits=d_active.to(torch.int32),
+            decode_before=d_before,
+            decode_state_rows=d_state_rows,
+            decode_pages=d_pages,
+            decode_candidates=d_pending[:, None],
+            decode_live_rows=d_in.live_rows,
+            width=1,
+        )
+
+        embed_out = self.decoder.embedding()
+        p_off = meta.gdp.prompt_offset
+        _inject_mixed_vision(
+            self.vision_state,
+            split.prompt_vision_indices,
+            embed_out[p_off : p_off + self.prefill],
+        )
+        logits, final_hidden = self.decoder.forward_embeddings(embed_out)
+        assert logits is not None
+
+        save_hidden(
+            self.decoder.scratch.selected_hidden[:b],
+            self.pool.last_hidden,
+            torch.where(d_active, d_state_rows, 0),
+            d_active.to(torch.int32),
+        )
+        save_hidden(
+            self.decoder.scratch.selected_hidden[b:],
+            self.pool.last_hidden,
+            torch.where(p_active, prompt_meta.state_rows[:1], 0),
+            p_active.to(torch.int32),
+        )
+        self.mixed_batch.finish(prompt_meta, decode_meta, split=split)
+
+        self.decode_sampler.run(logits[:b])
+        self.prompt_sampler.run(logits[b:])
+        self.completion.merge(
+            self.prompt_completion,
+            self.decode_completion,
+            p_in.row_slot_ids[0],
+            self.frame,
+        )
+
+        if mtp is not None:
+            assert draft_tables is not None and prompt_previous is not None and decode_previous is not None
+            _absorb_prompt_to_mtp(
+                mtp,
+                draft_tables,
+                prompt_safe_slot=p_safe,
+                prompt_tokens=prompt_meta.token_ids[: self.prefill],
+                prompt_final_hidden=final_hidden[p_off : p_off + self.prefill],
+                prompt_previous=prompt_previous,
+                prompt_active=p_active[0],
+                start_pos=prompt_meta.starts[0],
+                length=prompt_meta.lengths[0].long(),
+            )
+            mtp.absorb_batch(
+                d_pending[:, None],
+                decode_previous[:, None, :],
+                start_positions=(d_before - 1).clamp_min(0),
+                counts=d_active.to(torch.int32),
+                page_tables=draft_tables[d_safe],
+            )
+
+    def __call__(self) -> None:
+        self.forward()
+
+
+class _PreparedMixedMTPGeneration:
+    """Wrap width-1 mixed text generation with shifted MTP KV absorption."""
+
+    def __init__(
+        self,
+        generation: _PreparedMixedTextGeneration,
+        mtp: PreparedMistral5MTP,
+        draft_tables: torch.Tensor,
+    ) -> None:
+        self.generation = generation
+        self.mtp = mtp
+        self.draft_tables = draft_tables
+
+    def __call__(self) -> None:
+        self.generation.forward(mtp=self.mtp, draft_tables=self.draft_tables)
+
+
+class _PreparedMixedSpeculativeRound:
+    """Combine one prompt chunk with ``B - 1`` MTP speculative draft/verify/commit lanes."""
+
+    def __init__(
+        self,
+        ctx: _SpeculativeContext,
+        batch: int,
+        width: int,
+        prefill: int,
+        name: str,
+        *,
+        decoder_scratch: DecoderScratch,
+        prompt_completion: CompletionOutputs,
+        decode_completion: CompletionOutputs,
+        runtime,
+        vision_state: VisionState | None = None,
+    ) -> None:
+        if width <= 1:
+            raise ValueError("_PreparedMixedSpeculativeRound requires width > 1")
+        self.ctx = ctx
+        self.batch = batch
+        self.width = width
+        self.prefill = prefill
+        self.name = name
+        self.prompt_completion = prompt_completion
+        self.decode_completion = decode_completion
+        self.vision_state = vision_state
+        self.vocabulary_parallel = ctx.vocabulary_parallel
+        device = ctx.pool.backing.device
+        blocks = int(ctx.inputs.page_tables.shape[1])
+        vocab = ctx.requests.vocab_size
+        cfg = ctx.weights.config
+
+        self.gdp_records = GDPMultiLayerRecords.allocate(
+            cfg.num_gdp_blocks,
+            batch,
+            cfg.local_gdp_v_heads(ctx.weights.shard),
+            width,
+            device,
+            num_householder=cfg.gdp.num_householder,
+            key_head_dim=cfg.gdp.qk_head_dim,
+            value_head_dim=cfg.gdp.v_head_dim,
+        )
+        self.verify_metadata = Mistral5Metadata.allocate_mixed(
+            decode_seqs=batch,
+            decode_tokens=batch * width,
+            prompt_offset=_mixed_prompt_offset(batch, width),
+            prompt_tokens=prefill,
+            max_pages_per_seq=blocks,
+            device=device,
+            logit_rows=mixed_sample_rows(batch, width),
+        )
+        mixed_overlap = ctx.stream_overlap and ctx.weights.shard.world_size > 1
+        self.verify_decoder = PreparedMistral5Decoder(
+            ctx.weights,
+            ctx.pool,
+            self.verify_metadata,
+            mode="mixed_verify",
+            session=ctx.session,
+            workspace=ctx.workspaces.main,
+            moe_workspace=ctx.workspaces.moe if mixed_overlap else ctx.workspaces.main,
+            scratch=decoder_scratch,
+            name=f"{name}.target",
+            stream_overlap=mixed_overlap,
+            max_width=width,
+            gdp_records=self.gdp_records,
+            gather_logits=not self.vocabulary_parallel,
+            runtime=runtime,
+            vocabulary_runtime=ctx.vocabulary_runtime,
+            coordinator=ctx.coordinator,
+        )
+        self.conv_state = ctx.conv_state_for_batch(batch, width)
+        self.mixed_batch = PreparedMixedBatch(
+            ctx.inputs,
+            ctx.requests,
+            batch=batch,
+            width=width,
+            prefill=prefill,
+            blocks=blocks,
+            shard=ctx.weights.shard,
+            pool=ctx.pool,
+            vision_state=vision_state,
+            build_partitions=False,
+            page_tokens=PAGE_TOKENS,
+        )
+        self.validation = PreparedAllReduce(
+            self.mixed_batch.validation_input,
+            self.mixed_batch.validation_sum,
+            runtime=ctx.runtime,
+            coordinator=ctx.coordinator,
+            session=ctx.session,
+            name=f"{name}.validation",
+        )
+        self.validation.functional(session=ctx.session)
+        self.mixed_batch.functional()
+
+        self._d_slots = torch.full((batch,), -1, dtype=torch.int32, device=device)
+        self._d_gens = torch.zeros((batch,), dtype=torch.int64, device=device)
+        self._d_live = torch.zeros((1,), dtype=torch.int32, device=device)
+        self._d_limits = torch.zeros((batch,), dtype=torch.int32, device=device)
+
+        self._p_slots = torch.full((1,), -1, dtype=torch.int32, device=device)
+        self._p_gens = torch.zeros((1,), dtype=torch.int64, device=device)
+        self._p_live = torch.zeros((1,), dtype=torch.int32, device=device)
+        self._p_sample = torch.zeros((1,), dtype=torch.int32, device=device)
+
+        self.prompt_gather: PreparedAllGather | None = None
+        if self.vocabulary_parallel:
+            assert self.verify_decoder.scratch.local_logits is not None
+            decode_logits_ex = None
+            decode_local_ex = self.verify_decoder.scratch.local_logits[: batch * width]
+            local_prompt = self.verify_decoder.scratch.local_logits[batch * width :]
+            prompt_logits_ex = torch.zeros((1, vocab), dtype=local_prompt.dtype, device=device)
+            self.prompt_gather = PreparedAllGather(
+                local_prompt,
+                prompt_logits_ex,
+                runtime=ctx.vocabulary_runtime,
+                coordinator=ctx.coordinator,
+                session=ctx.session,
+                name=f"{name}.prompt.vocab_ag",
+            )
+            self.prompt_gather.functional(session=ctx.session)
+        else:
+            assert self.verify_decoder.scratch.logits is not None
+            decode_logits_ex = self.verify_decoder.scratch.logits[: batch * width]
+            decode_local_ex = None
+            prompt_logits_ex = self.verify_decoder.scratch.logits[batch * width :]
+
+        self.ops = _SpeculativeSamplingOps(
+            ctx,
+            batch,
+            width,
+            name,
+            slots=self._d_slots,
+            gens=self._d_gens,
+            live=self._d_live,
+            limits=self._d_limits,
+            logits=decode_logits_ex,
+            local_logits=decode_local_ex,
+            completion=decode_completion,
+            grammar_delivery=False,
+        )
+        self.prompt_sampler = PreparedSampling(
+            prompt_logits_ex,
+            ctx.requests,
+            self._p_slots,
+            self._p_gens,
+            self._p_live,
+            prompt_completion,
+            ctx.frame,
+            ctx.sequence,
+            sample_enabled=self._p_sample,
+            grammar_delivery=False,
+        )
+        self.prompt_sampler.prepare()
+        prepare_sampling_broadcast(
+            self.prompt_sampler,
+            runtime=ctx.vocabulary_runtime,
+            session=ctx.session,
+            coordinator=ctx.coordinator,
+            name=f"{name}.prompt.sampling",
+        )
+        self.prompt_sampler.functional(session=ctx.session)
+        assert isinstance(self.verify_metadata.gdp, MixedGDPMetadata)
+        self.commit_task = _register_gdp_commit_task(
+            self.verify_decoder,
+            self.verify_metadata.gdp.decode,
+            self.conv_state,
+            stream_overlap=ctx.stream_overlap,
+            device=device,
+        )
+
+    def close(self) -> None:
+        if self.commit_task is not None:
+            self.commit_task.close()
+            self.commit_task = None
+
+    def __call__(self) -> None:
+        ctx = self.ctx
+        b, w = self.batch, self.width
+        dim = ctx.weights.config.dim
+        device = ctx.inputs.token_ids.device
+        meta = self.verify_metadata
+        assert isinstance(meta.gdp, MixedGDPMetadata)
+
+        scratch = self.ops.allocate_scratch(device)
+        split, validation = self.mixed_batch.validate()
+        _validate_mixed_draft_tables(
+            validation,
+            split=split,
+            requests=ctx.requests,
+            draft_tables=ctx.draft_tables,
+            pages=ctx.pool.memory_capacity[1:],
+            batch=b,
+            width=w,
+        )
+        totals = self.validation(validation)
+        prompt_meta, decode_validated = self.mixed_batch.begin_roles(totals, split=split)
+
+        p_in = split.prompt_inputs
+        d_in = split.decode_inputs
+        self._p_slots.copy_(p_in.row_slot_ids[:1])
+        self._p_gens.copy_(p_in.row_generations[:1])
+        self._p_live.copy_(p_in.live_rows)
+        self._p_sample.copy_(p_in.sample_enabled[:1])
+
+        self._d_slots.copy_(d_in.row_slot_ids[:b])
+        self._d_gens.copy_(d_in.row_generations[:b])
+        self._d_live.copy_(d_in.live_rows)
+        self._d_limits.copy_(d_in.query_lengths[:b])
+
+        slots = d_in.row_slot_ids[:b].long()
+        safe = slots.clamp(0, ctx.requests.capacity - 1)
+        active = decode_validated.lengths > 0
+        before = ctx.requests.consumed_tokens[safe]
+        pending = ctx.requests.pending_token[safe]
+        limits = torch.where(active, d_in.query_lengths[:b], 0)
+        state_rows = d_in.request_state_rows[safe, 0]
+
+        p_safe = p_in.row_slot_ids[:1].long().clamp(0, ctx.requests.capacity - 1)
+        p_active = prompt_meta.lengths[:1] > 0
+
+        prompt_previous = torch.empty((1, dim), dtype=torch.bfloat16, device=device)
+        gather_rows(ctx.pool.last_hidden, torch.where(p_active, prompt_meta.state_rows[:1], 0), prompt_previous)
+        previous = torch.empty((b, dim), dtype=torch.bfloat16, device=device)
+        gather_rows(ctx.pool.last_hidden, torch.where(active, state_rows, 0), previous)
+
+        candidates, drafts, probabilities, valid, draft_norm_stats = self.ops.propose(
+            slots=slots,
+            safe=safe,
+            active=active,
+            before=before,
+            pending=pending,
+            limits=limits,
+            previous=previous,
+            scratch=scratch,
+        )
+        _populate_mixed_metadata(
+            meta,
+            prompt_meta=prompt_meta,
+            decode_active=active,
+            decode_limits=limits,
+            decode_before=before,
+            decode_state_rows=state_rows,
+            decode_pages=d_in.page_tables[safe],
+            decode_candidates=candidates,
+            decode_live_rows=d_in.live_rows,
+            width=w,
+        )
+
+        self.conv_state.snapshot_history(
+            meta.gdp.decode.initial_state_indices,
+            meta.gdp.decode.num_seqs,
+        )
+        embed_out = self.verify_decoder.embedding()
+        p_off = meta.gdp.prompt_offset
+        _inject_mixed_vision(
+            self.vision_state,
+            split.prompt_vision_indices,
+            embed_out[p_off : p_off + self.prefill],
+        )
+        verify_logits, final_hidden = self.verify_decoder.forward_embeddings(embed_out)
+        assert verify_logits is not None
+
+        save_hidden(
+            self.verify_decoder.scratch.selected_hidden[b * w :],
+            ctx.pool.last_hidden,
+            torch.where(p_active, prompt_meta.state_rows[:1], 0),
+            p_active.to(torch.int32),
+        )
+        self.mixed_batch.prompt_batch.finish(prompt_meta, inputs=p_in)
+        prompt_logits = (
+            self.prompt_gather(verify_logits[b * w :])
+            if self.prompt_gather is not None
+            else verify_logits[b * w :]
+        )
+        self.prompt_sampler.run(prompt_logits)
+
+        emitted = self.ops.verify_and_commit(
+            verify_logits[: b * w],
+            candidates=candidates,
+            drafts=drafts,
+            probabilities=probabilities,
+            valid=valid,
+            draft_norm_stats=draft_norm_stats,
+            limits=limits,
+            scratch=scratch,
+        )
+
+        commit_inputs: list[torch.Tensor] | None = None
+        commit_outputs: list[torch.Tensor] | None = None
+        if self.commit_task is not None:
+            gdp0 = ctx.pool.gdp_states()[0]
+            commit_inputs = [
+                emitted,
+                meta.gdp.decode.initial_state_indices,
+                meta.gdp.decode.final_state_indices,
+                meta.gdp.decode.num_seqs,
+            ]
+            commit_outputs = [gdp0.recurrent_state]
+            self.commit_task.launch(verify_logits, commit_inputs, commit_outputs)
+        else:
+            self.verify_decoder.commit_gdp_speculation(
+                source_state_indices=meta.gdp.decode.initial_state_indices,
+                accepted_lens=emitted,
+                num_seqs=meta.gdp.decode.num_seqs,
+                final_state_indices=meta.gdp.decode.final_state_indices,
+            )
+            self.conv_state.rollback_speculative_tail(
+                meta.gdp.decode.initial_state_indices,
+                emitted,
+                meta.gdp.decode.num_seqs,
+                final_state_indices=meta.gdp.decode.final_state_indices,
+            )
+
+        hidden_bw = self.verify_decoder.scratch.selected_hidden[: b * w].view(b, w, dim)
+        row_arange = torch.arange(b, device=device)
+        last_hidden = hidden_bw[row_arange, (emitted - 1).clamp_min(0).long()]
+        save_hidden(
+            last_hidden,
+            ctx.pool.last_hidden,
+            torch.where(emitted > 0, state_rows, 0),
+            (emitted > 0).to(torch.int32),
+        )
+
+        context_bw = torch.cat((previous[:, None, :], hidden_bw[:, :-1, :]), dim=1)
+        ctx.mtp.absorb_batch(
+            candidates,
+            context_bw,
+            start_positions=(before - 1).clamp_min(0),
+            counts=emitted,
+            page_tables=ctx.draft_tables[safe],
+        )
+        _absorb_prompt_to_mtp(
+            ctx.mtp,
+            ctx.draft_tables,
+            prompt_safe_slot=p_safe,
+            prompt_tokens=prompt_meta.token_ids[: self.prefill],
+            prompt_final_hidden=final_hidden[p_off : p_off + self.prefill],
+            prompt_previous=prompt_previous,
+            prompt_active=p_active[0],
+            start_pos=prompt_meta.starts[0],
+            length=prompt_meta.lengths[0].long(),
+        )
+        if self.commit_task is not None:
+            assert commit_inputs is not None and commit_outputs is not None
+            self.commit_task.join(ctx.mtp.pool.key_cache, commit_inputs, commit_outputs)
+        ctx.completion.merge(
+            self.prompt_completion,
+            self.decode_completion,
+            p_in.row_slot_ids[0],
+            ctx.frame,
+        )
 
 
 def _collect_close_resources(
@@ -1956,6 +2957,9 @@ def _preparation_identities(
     if config.gdp_quantization is not None:
         tuning_payload["gdp_quantization"] = config.gdp_quantization
         forward_namespace["gdp_quantization"] = config.gdp_quantization
+    if config.mixed_prefill:
+        tuning_payload["mixed_prefill"] = True
+        forward_namespace["mixed_prefill"] = True
     tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
     identity = hashlib.sha256(
         json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()
@@ -2125,7 +3129,14 @@ def _prepare_rank_body(
             backed_slots=backed_slots,
         )
         requests = DeviceRequestState.allocate(device, vocab_size=VOCABULARY, capacity=slots)
-        inputs = BatchInputs.allocate(config.prefill_chunk_size, blocks, device, capacity=slots)
+        max_input_tokens = max(config.prefill_chunk_size, config.mixed_max_tokens)
+        inputs = BatchInputs.allocate(
+            max_input_tokens,
+            blocks,
+            device,
+            capacity=slots,
+            mixed=config.mixed_prefill,
+        )
         admission = AdmissionBuffers.allocate(device, vocab_size=VOCABULARY, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         frame = torch.zeros(1, dtype=torch.int32, device=device)
@@ -2134,6 +3145,7 @@ def _prepare_rank_body(
             (2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity),
             device=device,
         )
+        mixed_completions = (completion.private(), completion.private()) if config.mixed_shapes else None
         grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=shard)
         cleanup.grammar_delivery = grammar_delivery
 
@@ -2208,7 +3220,7 @@ def _prepare_rank_body(
         vision_owners: list[object] = []
         if vision_weights is not None:
             vision_inputs = VisionInputs.allocate(device)
-            vision_prefill = PrefillVisionInputs.allocate(config.prefill_chunk_size, device)
+            vision_prefill = PrefillVisionInputs.allocate(max_input_tokens, device)
             vision_state = VisionState(
                 inputs,
                 vision_prefill,
@@ -2254,7 +3266,9 @@ def _prepare_rank_body(
     signatures: dict[str, GraphSignature] = {}
     prefill_decoders: dict[int, tuple[PreparedMistral5Decoder, _Mistral5Batch, _PreparedTextGeneration]] = {}
     decode_decoders: dict[int, PreparedMistral5Decoder] = {}
+    mixed_w1_decoders: dict[tuple[int, int], tuple[PreparedMistral5Decoder, _PreparedMixedTextGeneration]] = {}
     speculative_rounds: list[_PreparedSpeculativeRound] = []
+    mixed_speculative_rounds: list[_PreparedMixedSpeculativeRound] = []
     zero_scratch_tensors: list[torch.Tensor] = []
 
     graph_modes = serving_modes(config.mtp, config.mtp_only)
@@ -2278,6 +3292,18 @@ def _prepare_rank_body(
         "sample_enabled",
         "sampling_grammar_mask",
     )
+    base_mixed_fields = (
+        "request_state_rows",
+        "row_slot_ids",
+        "row_generations",
+        "live_rows",
+        "query_lengths",
+        "token_ids",
+        "page_tables",
+        "sample_enabled",
+        "prefill_row",
+        "sampling_grammar_mask",
+    )
     spec_fields = (
         "request_state_rows",
         "row_slot_ids",
@@ -2295,13 +3321,31 @@ def _prepare_rank_body(
         len(graph_modes) * (len(config.prefill_capacities) + 4 * len(config.batch_capacities))
         + (len(config.batch_capacities) if False in graph_modes else 0)
         + (len(config.speculative_shapes) if config.mtp else 0)
+        + len(config.mixed_shapes)
         + (len(PATCH_CAPACITIES) if vision_state is not None else 0)
     )
 
     with phase(progress, "Construct graph catalog", total=graph_count) as stage:
-        def add(name: str, fn: object, kind: str, rows: int, tokens: int, fields, *, enabled=None) -> None:
+        def add(
+            name: str,
+            fn: object,
+            kind: str,
+            rows: int,
+            tokens: int,
+            fields,
+            *,
+            enabled=None,
+            prefill: int = 0,
+        ) -> None:
             forwards[name] = fn
-            signatures[name] = GraphSignature(kind, rows, tokens, tuple(fields), speculation_enabled=enabled)
+            signatures[name] = GraphSignature(
+                kind,
+                rows,
+                tokens,
+                tuple(fields),
+                speculation_enabled=enabled,
+                prefill_capacity=prefill,
+            )
             stage.update(advance=1)
 
         if vision_state is not None and vision_weights is not None and vision_storage is not None:
@@ -2493,6 +3537,193 @@ def _prepare_rank_body(
                 )
                 add(name, round_op, "speculative", b_cap, width, spec_fields, enabled=True)
 
+        if config.mixed_shapes:
+            assert mixed_completions is not None
+            prompt_completion, decode_completion = mixed_completions
+            w1_shapes = sorted(
+                {(b, p) for _, b, w, p in config.mixed_shapes if w == 1},
+                key=lambda shape: (_mixed_decoder_tokens(shape[0], 1, shape[1]), shape[0]),
+                reverse=True,
+            )
+            if w1_shapes:
+                w1_tok_caps = [_mixed_decoder_tokens(b, 1, p) for b, p in w1_shapes]
+                max_w1_toks, min_w1_toks = max(w1_tok_caps), min(w1_tok_caps)
+                max_w1_samples = max(mixed_sample_rows(b, 1) for b, _ in w1_shapes)
+                w1_w2_mx = weights_support_mxfp8 and uses_quantized_dense_activation(
+                    max_w1_toks, activation_mode="auto", session=session, device=device
+                )
+                w1_all_fused = weights_support_mxfp8 and uses_quantized_dense_activation(
+                    min_w1_toks, activation_mode="auto", session=session, device=device
+                )
+                w1_gdp_mx, w1_gdp_bf16 = decoder_gdp_gated_scratch_flags(
+                    weights,
+                    min_w1_toks,
+                    max_w1_toks,
+                    activation_mode="auto",
+                    session=session,
+                    device=device,
+                )
+                shared_mixed_w1_scratch = DecoderScratch.allocate(
+                    max_w1_toks,
+                    model_cfg,
+                    device,
+                    world_size=shard.world_size,
+                    logit_rows=max_w1_samples,
+                    compute_logits=True,
+                    gather_logits=True,
+                    allocate_w2_mx=w1_w2_mx,
+                    allocate_intermediate=not w1_all_fused,
+                    include_mxfp8_gdp_gated=w1_gdp_mx,
+                    include_bf16_gdp_gated=w1_gdp_bf16,
+                )
+                zero_scratch_tensors.extend(_decoder_scratch_tensors(shared_mixed_w1_scratch))
+                for b_cap, p_cap in w1_shapes:
+                    dec_toks = _mixed_decoder_tokens(b_cap, 1, p_cap)
+                    m_runtime = _prefill_collective_runtime(dec_toks, collective, prefill_collective)
+                    m_meta = Mistral5Metadata.allocate_mixed(
+                        decode_seqs=b_cap,
+                        decode_tokens=b_cap,
+                        prompt_offset=_mixed_prompt_offset(b_cap, 1),
+                        prompt_tokens=p_cap,
+                        max_pages_per_seq=blocks,
+                        device=device,
+                        logit_rows=mixed_sample_rows(b_cap, 1),
+                    )
+                    m_dec = PreparedMistral5Decoder(
+                        weights,
+                        pool,
+                        m_meta,
+                        mode="mixed",
+                        session=session,
+                        workspace=workspaces.main,
+                        moe_workspace=workspaces.moe if prefill_stream_overlap else workspaces.main,
+                        scratch=shared_mixed_w1_scratch.rows(dec_toks, logit_rows=mixed_sample_rows(b_cap, 1)),
+                        name=f"mixed{b_cap}x1p{p_cap}",
+                        stream_overlap=prefill_stream_overlap,
+                        runtime=m_runtime,
+                        vocabulary_runtime=vocabulary_collective,
+                        coordinator=coordinator,
+                    )
+                    cleanup.decoders.append(m_dec)
+                    m_batch = PreparedMixedBatch(
+                        inputs,
+                        requests,
+                        batch=b_cap,
+                        width=1,
+                        prefill=p_cap,
+                        blocks=blocks,
+                        shard=shard,
+                        pool=pool,
+                        vision_state=vision_state,
+                        build_partitions=False,
+                        page_tokens=PAGE_TOKENS,
+                    )
+                    m_gen = _PreparedMixedTextGeneration(
+                        m_dec,
+                        m_batch,
+                        pool,
+                        completion,
+                        prompt_completion,
+                        decode_completion,
+                        frame,
+                        sequence,
+                        runtime=collective,
+                        vocabulary_runtime=vocabulary_collective,
+                        coordinator=coordinator,
+                        session=session,
+                        name=f"mixed{b_cap}x1p{p_cap}.gen",
+                        vision_state=vision_state,
+                    )
+                    mixed_w1_decoders[(b_cap, p_cap)] = (m_dec, m_gen)
+
+            spec_mixed_shapes = [
+                (b, w, p) for enabled, b, w, p in config.mixed_shapes if enabled and w > 1
+            ]
+            shared_mixed_verify_scratch: DecoderScratch | None = None
+            if spec_mixed_shapes:
+                assert spec_ctx is not None
+                mv_tok_caps = [_mixed_decoder_tokens(b, w, p) for b, w, p in spec_mixed_shapes]
+                max_mv_toks, min_mv_toks = max(mv_tok_caps), min(mv_tok_caps)
+                max_mv_samples = max(mixed_sample_rows(b, w) for b, w, _ in spec_mixed_shapes)
+                mv_w2_mx = weights_support_mxfp8 and uses_quantized_dense_activation(
+                    max_mv_toks, activation_mode="auto", session=session, device=device
+                )
+                mv_all_fused = weights_support_mxfp8 and uses_quantized_dense_activation(
+                    min_mv_toks, activation_mode="auto", session=session, device=device
+                )
+                mv_gdp_mx, mv_gdp_bf16 = decoder_gdp_gated_scratch_flags(
+                    weights,
+                    min_mv_toks,
+                    max_mv_toks,
+                    activation_mode="auto",
+                    session=session,
+                    device=device,
+                )
+                shared_mixed_verify_scratch = DecoderScratch.allocate(
+                    max_mv_toks,
+                    model_cfg,
+                    device,
+                    world_size=shard.world_size,
+                    logit_rows=max_mv_samples,
+                    compute_logits=True,
+                    gather_logits=not spec_ctx.vocabulary_parallel,
+                    allocate_w2_mx=mv_w2_mx,
+                    allocate_intermediate=not mv_all_fused,
+                    include_mxfp8_gdp_gated=mv_gdp_mx,
+                    include_bf16_gdp_gated=mv_gdp_bf16,
+                )
+                zero_scratch_tensors.extend(_decoder_scratch_tensors(shared_mixed_verify_scratch))
+
+            for enabled, b_cap, width, p_cap in sorted(
+                config.mixed_shapes,
+                key=lambda shape: (mixed_token_capacity(shape[1], shape[2], shape[3]), shape[1], shape[2]),
+                reverse=True,
+            ):
+                suffix = "-no-mtp" if config.mtp and not enabled else ""
+                name = mixed_graph_name(b_cap, width, p_cap, suffix=suffix)
+                fields = list(base_mixed_fields)
+                if enabled:
+                    fields.append("draft_page_tables")
+                if vision_state is not None:
+                    fields.extend(("vision_token_indices", "vision_feature_slot"))
+                if width == 1:
+                    _, m_gen = mixed_w1_decoders[(b_cap, p_cap)]
+                    if enabled:
+                        assert spec_ctx is not None
+                        fwd: object = _PreparedMixedMTPGeneration(m_gen, spec_ctx.mtp, spec_ctx.draft_tables)
+                    else:
+                        fwd = m_gen
+                else:
+                    assert spec_ctx is not None and shared_mixed_verify_scratch is not None
+                    dec_toks = _mixed_decoder_tokens(b_cap, width, p_cap)
+                    m_runtime = _prefill_collective_runtime(dec_toks, collective, prefill_collective)
+                    m_round = _PreparedMixedSpeculativeRound(
+                        spec_ctx,
+                        b_cap,
+                        width,
+                        p_cap,
+                        name,
+                        decoder_scratch=shared_mixed_verify_scratch.rows(
+                            dec_toks, logit_rows=mixed_sample_rows(b_cap, width)
+                        ),
+                        prompt_completion=prompt_completion,
+                        decode_completion=decode_completion,
+                        runtime=m_runtime,
+                        vision_state=vision_state,
+                    )
+                    mixed_speculative_rounds.append(m_round)
+                    cleanup.decoders.append(m_round)
+                    cleanup.decoders.append(m_round.verify_decoder)
+                    zero_scratch_tensors.extend(
+                        (
+                            m_round.gdp_records.delta_cache,
+                            m_round.gdp_records.k_cache,
+                            m_round.gdp_records.decay_cache,
+                        )
+                    )
+                    fwd = m_round
+                add(name, fwd, "mixed", b_cap, width, fields, enabled=enabled, prefill=p_cap)
+
         resume_weights = _ResumeWeights(shard=weights.shard, head=weights.lm_head)
         for enabled in graph_modes:
             suffix = "-no-mtp" if config.mtp and not enabled else ""
@@ -2554,7 +3785,9 @@ def _prepare_rank_body(
                     (
                         *(dec for dec, _, _ in prefill_decoders.values()),
                         *decode_decoders.values(),
+                        *(dec for dec, _ in mixed_w1_decoders.values()),
                         *(round_op.verify_decoder for round_op in speculative_rounds),
+                        *(round_op.verify_decoder for round_op in mixed_speculative_rounds),
                     )
                 )
             )
@@ -2712,19 +3945,26 @@ def _prepare_rank_body(
             (
                 *(dec for dec, _, _ in prefill_decoders.values()),
                 *decode_decoders.values(),
+                *(dec for dec, _ in mixed_w1_decoders.values()),
                 *(round_op.verify_decoder for round_op in speculative_rounds),
+                *(round_op.verify_decoder for round_op in mixed_speculative_rounds),
             )
         )
     )
     close_resources = _collect_close_resources(
         decoders,
-        speculative_rounds,
+        (*speculative_rounds, *mixed_speculative_rounds),
         prefill_collective,
         vision_collective,
         sampling_collective,
         logprob_collective,
         vocabulary_collective,
         collective,
+    )
+    mixed_zero_ranges = (
+        ()
+        if mixed_completions is None
+        else (*mixed_completions[0].zero_ranges(), *mixed_completions[1].zero_ranges())
     )
     return PreparedModel(
         rebuild_weights=rebuild_weights,
@@ -2738,7 +3978,7 @@ def _prepare_rank_body(
         server_config=server_config,
         memory_report=memory,
         close_resources=close_resources,
-        export_zero_ranges=(*storage_ranges(zero_tensors), *completion.zero_ranges()),
+        export_zero_ranges=(*storage_ranges(zero_tensors), *completion.zero_ranges(), *mixed_zero_ranges),
         resources=(
             weights,
             vision_weights,
@@ -2768,7 +4008,10 @@ def _prepare_rank_body(
             vision_owners,
             prefill_decoders,
             decode_decoders,
+            mixed_w1_decoders,
             speculative_rounds,
+            mixed_speculative_rounds,
+            mixed_completions,
         ),
     )
 
