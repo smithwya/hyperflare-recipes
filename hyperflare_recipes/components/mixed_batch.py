@@ -346,6 +346,7 @@ class PreparedMixedBatch:
         vision_state=None,
         build_partitions: bool = False,
         steering: bool = False,
+        page_tokens: int | None = None,
     ):
         if inputs.prefill_row is None:
             raise ValueError("PreparedMixedBatch requires BatchInputs allocated with mixed=True")
@@ -369,10 +370,11 @@ class PreparedMixedBatch:
             batch,
             blocks,
             device,
-            samples=batch * width,
+            samples=batch,
             max_query_tokens=width,
             steering=steering,
         )
+        batch_kwargs = {} if page_tokens is None else {"page_tokens": page_tokens}
         self.prompt_batch = prepare_batch(
             prompt_example,
             requests,
@@ -380,6 +382,7 @@ class PreparedMixedBatch:
             mode="prefill",
             shard=shard,
             pool=pool,
+            **batch_kwargs,
         )
         self.decode_batch = prepare_batch(
             decode_example,
@@ -389,6 +392,7 @@ class PreparedMixedBatch:
             shard=shard,
             pool=pool,
             verification_width=width,
+            **batch_kwargs,
         )
         capacity = requests.capacity
         self.validation_input = torch.zeros((1, max(8, 2 * capacity)), dtype=torch.bfloat16, device=device)

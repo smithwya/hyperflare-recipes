@@ -375,3 +375,70 @@ def test_prepared_mixed_batch_rotary_vision_and_partitions_cuda():
     assert requests.error_code[1].item() == 32
     assert requests.consumed_tokens[1].item() == 0
     assert combined2.lengths[:2].tolist() == [1, 0]
+
+
+@torch.no_grad()
+def test_prepared_mixed_batch_multi_row_speculative_width_and_page_tokens_cuda():
+    device = torch.device("cuda", 0)
+    batch, width, prefill = 2, 4, 8
+    tokens = mixed_token_capacity(batch, width, prefill)
+    requests = DeviceRequestState.allocate(device, vocab_size=64, capacity=4)
+    inputs = BatchInputs.allocate(tokens, 4, device, capacity=4, mixed=True)
+    pool = SimpleNamespace(
+        memory_capacity=torch.tensor([8, 32], dtype=torch.int64, device=device),
+        last_hidden=torch.zeros((8, 8), dtype=torch.bfloat16, device=device),
+    )
+
+    mixed_batch = PreparedMixedBatch(
+        inputs,
+        requests,
+        batch=batch,
+        width=width,
+        prefill=prefill,
+        blocks=4,
+        shard=TensorParallelShard(0, 1),
+        pool=pool,
+        page_tokens=64,
+    )
+    mixed_batch.functional()
+
+    # Row 0 decodes at position 63 with verification limit 4 (crosses into page 1 under 64-token pages);
+    # row 1 prefills 4 prompt tokens starting at position 0.
+    _reset_mixed(
+        requests,
+        inputs,
+        device,
+        lanes=[
+            (0, 1, 63, 7, 4, 1),
+            (1, 2, 0, -1, 4, 2),
+        ],
+        prefill_row=1,
+    )
+    inputs.page_tables[0, 1] = 3  # second 64-token page required for positions 63..66
+    inputs.token_ids[4:8].copy_(torch.tensor([21, 22, 23, 24], dtype=torch.int64, device=device))
+
+    split, validation = mixed_batch.validate()
+    prompt_meta, decode_meta = mixed_batch.begin_roles(validation, split=split)
+    assert requests.status[:2].tolist() == [RUNNING, RUNNING]
+    assert prompt_meta.lengths[0].item() == 4
+    assert prompt_meta.token_ids[:4].tolist() == [21, 22, 23, 24]
+    assert decode_meta.lengths[:2].tolist() == [1, 0]
+
+    # Missing page 1 on row 0 must fail page-table validation under 64-token pages.
+    _reset_mixed(
+        requests,
+        inputs,
+        device,
+        lanes=[
+            (0, 3, 63, 7, 4, 1),
+            (1, 4, 0, -1, 4, 2),
+        ],
+        prefill_row=1,
+    )
+    inputs.page_tables[0, 1] = -1
+    split_bad, val_bad = mixed_batch.validate()
+    prompt_meta_bad, decode_meta_bad = mixed_batch.begin_roles(val_bad, split=split_bad)
+    assert requests.status[0].item() == ERROR
+    assert requests.status[1].item() == RUNNING
+    assert decode_meta_bad.lengths[:2].tolist() == [0, 0]
+    assert prompt_meta_bad.lengths[0].item() == 4
