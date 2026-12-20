@@ -291,6 +291,9 @@ class SparseMQAMetadata:
     slots: torch.Tensor
     cache_lengths: torch.Tensor
     active_width: torch.Tensor | None = None
+    prompt_page_table: torch.Tensor | None = None
+    decode_tokens: int | None = None
+    prompt_offset: int | None = None
 
     @classmethod
     def allocate(
@@ -324,6 +327,56 @@ class SparseMQAMetadata:
                 torch.zeros((1,), dtype=torch.int32, device=device) if use_active_width else None
             ),
         )
+
+    @classmethod
+    def allocate_mixed(
+        cls,
+        *,
+        decode_seqs: int,
+        decode_tokens: int,
+        prompt_offset: int,
+        prompt_tokens: int,
+        max_pages_per_seq: int,
+        device: torch.device | str,
+        use_active_width: bool = False,
+    ) -> SparseMQAMetadata:
+        """Allocate fixed-address mixed metadata with disjoint decode and shared-table prompt slices.
+
+        ``page_table`` has ``decode_seqs + 1`` rows: rows ``0 .. decode_seqs - 1`` hold
+        decode/verify request tables, and row ``decode_seqs`` holds the prompt request table
+        expanded as ``prompt_page_table`` so prompt DSA indexing uses the packed-contiguous route.
+        """
+        if any(
+            type(v) is not int or v <= 0
+            for v in (decode_seqs, decode_tokens, prompt_offset, prompt_tokens, max_pages_per_seq)
+        ):
+            raise ValueError("SparseMQAMetadata mixed capacities must be positive integers")
+        if prompt_offset < decode_tokens:
+            raise ValueError(
+                f"SparseMQAMetadata prompt_offset={prompt_offset} must be at least decode_tokens={decode_tokens}"
+            )
+        total_tokens = prompt_offset + prompt_tokens
+        page_table = torch.zeros((decode_seqs + 1, max_pages_per_seq), dtype=torch.int32, device=device)
+        token_page_table = torch.zeros((decode_tokens, max_pages_per_seq), dtype=torch.int32, device=device)
+        prompt_page_table = page_table[decode_seqs : decode_seqs + 1].expand(prompt_tokens, max_pages_per_seq)
+        return cls(
+            page_table=page_table,
+            token_page_table=token_page_table,
+            request_ids=torch.zeros((total_tokens,), dtype=torch.int32, device=device),
+            positions=torch.full((total_tokens,), -1, dtype=torch.int64, device=device),
+            slots=torch.full((total_tokens,), -1, dtype=torch.int64, device=device),
+            cache_lengths=torch.zeros((total_tokens,), dtype=torch.int32, device=device),
+            active_width=(
+                torch.zeros((1,), dtype=torch.int32, device=device) if use_active_width else None
+            ),
+            prompt_page_table=prompt_page_table,
+            decode_tokens=decode_tokens,
+            prompt_offset=prompt_offset,
+        )
+
+    @property
+    def is_mixed(self) -> bool:
+        return self.prompt_page_table is not None
 
     @property
     def shared_page_table(self) -> bool:
@@ -530,33 +583,94 @@ class PreparedDSAIndexer:
             **self._kw_options,
         ).compiled
 
-        indexer_mode = "prefill" if (mode == "prefill" and metadata.shared_page_table) else "decode"
-        caps = dsa_indexer.Caps(
-            device=self.device,
-            num_q_heads=self.n_heads,
-            max_q_rows=self.tokens,
-            max_page_table_width=int(metadata.token_page_table.shape[1]),
-            topk=dsa.topk,
-            mode=indexer_mode,
-            page_size=PAGE_TOKENS,
-            cache_format="fp8",
-        )
-        self.selection = PreparedSparseIndexer(
-            scratch.q_fp8,
-            scratch.query_weights,
-            index_k_cache,
-            metadata.token_page_table,
-            metadata.cache_lengths,
-            metadata.active_width,
-            scratch.selected_positions,
-            caps=caps,
-            session=session,
-            name=f"{name}.select",
-            workspace=workspace,
-        )
+        if metadata.is_mixed:
+            assert (
+                metadata.prompt_page_table is not None
+                and metadata.decode_tokens is not None
+                and metadata.prompt_offset is not None
+            )
+            d_end = metadata.decode_tokens
+            p_off = metadata.prompt_offset
+            p_tokens = self.tokens - p_off
+            if p_tokens <= 0 or int(metadata.prompt_page_table.shape[0]) != p_tokens:
+                raise ValueError("Mixed SparseMQAMetadata prompt_page_table disagrees with source token capacity")
+            decode_caps = dsa_indexer.Caps(
+                device=self.device,
+                num_q_heads=self.n_heads,
+                max_q_rows=d_end,
+                max_page_table_width=int(metadata.token_page_table.shape[1]),
+                topk=dsa.topk,
+                mode="decode",
+                page_size=PAGE_TOKENS,
+                cache_format="fp8",
+            )
+            self.selection = PreparedSparseIndexer(
+                scratch.q_fp8[:d_end],
+                scratch.query_weights[:d_end],
+                index_k_cache,
+                metadata.token_page_table,
+                metadata.cache_lengths[:d_end],
+                metadata.active_width,
+                scratch.selected_positions[:d_end],
+                caps=decode_caps,
+                session=session,
+                name=f"{name}.decode.select",
+                workspace=workspace,
+            )
+            prompt_caps = dsa_indexer.Caps(
+                device=self.device,
+                num_q_heads=self.n_heads,
+                max_q_rows=p_tokens,
+                max_page_table_width=int(metadata.prompt_page_table.shape[1]),
+                topk=dsa.topk,
+                mode="prefill",
+                page_size=PAGE_TOKENS,
+                cache_format="fp8",
+            )
+            self.prompt_selection: PreparedSparseIndexer | None = PreparedSparseIndexer(
+                scratch.q_fp8[p_off:],
+                scratch.query_weights[p_off:],
+                index_k_cache,
+                metadata.prompt_page_table,
+                metadata.cache_lengths[p_off:],
+                metadata.active_width,
+                scratch.selected_positions[p_off:],
+                caps=prompt_caps,
+                session=session,
+                name=f"{name}.prompt.select",
+                workspace=workspace,
+            )
+        else:
+            indexer_mode = "prefill" if (mode == "prefill" and metadata.shared_page_table) else "decode"
+            caps = dsa_indexer.Caps(
+                device=self.device,
+                num_q_heads=self.n_heads,
+                max_q_rows=self.tokens,
+                max_page_table_width=int(metadata.token_page_table.shape[1]),
+                topk=dsa.topk,
+                mode=indexer_mode,
+                page_size=PAGE_TOKENS,
+                cache_format="fp8",
+            )
+            self.selection = PreparedSparseIndexer(
+                scratch.q_fp8,
+                scratch.query_weights,
+                index_k_cache,
+                metadata.token_page_table,
+                metadata.cache_lengths,
+                metadata.active_width,
+                scratch.selected_positions,
+                caps=caps,
+                session=session,
+                name=f"{name}.select",
+                workspace=workspace,
+            )
+            self.prompt_selection = None
         self._functional_mode = False
 
     def functional(self, *, session: PreparationSession) -> PreparedDSAIndexer:
+        if self.prompt_selection is not None:
+            raise ValueError("Mixed PreparedDSAIndexer supports bound execution only")
         if not self._functional_mode:
             self._functional_mode = True
             self.proj_q.functional(session=session)
@@ -659,6 +773,10 @@ class PreparedDSAIndexer:
             self._qw_grid,
             **self._qw_options,
         )
+        if self.prompt_selection is not None:
+            self.selection()
+            self.prompt_selection()
+            return self.scratch.selected_positions
         return self.selection()
 
 

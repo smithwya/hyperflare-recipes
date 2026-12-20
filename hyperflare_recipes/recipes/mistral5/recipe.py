@@ -12,6 +12,7 @@ from typing import ClassVar
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
 from ignition.parameters import (
+    MixedPrefillParameters,
     ParameterContext,
     ParameterGroup,
     ParameterScope,
@@ -138,6 +139,7 @@ class GDPQuantizationParameters(ParameterGroup):
 class Mistral5Parameters(RecipeParameters):
     """Preparation parameters for Mistral 5 (NemoChonk Nano)."""
 
+    mixed_prefill: MixedPrefillParameters = MixedPrefillParameters()
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
